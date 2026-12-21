@@ -1,0 +1,60 @@
+# T2 motor bus mapping (ref channels.png)
+
+# id : id all'interno del relativo canale
+# index : indice in mujoco
+
+channels:
+  0:
+    name: left_arm
+    motors:
+      - {id: 1, joint: left_wrist_roll_joint, index: 8}
+      - {id: 2, joint: left_wrist_yaw_joint, index: 7}
+      - {id: 3, joint: left_wrist_pitch_joint, index: 6}
+      - {id: 4, joint: left_elbow_yaw_joint, index: 5}
+      - {id: 5, joint: left_elbow_pitch_joint, index: 4}
+      - {id: 6, joint: left_shoulder_roll_joint, index: 3}
+      - {id: 7, joint: left_shoulder_pitch_joint, index: 2}
+
+  1:
+    name: head
+    motors:
+      - {id: 1, joint: aa_head_yaw_joint, index: 0}
+      - {id: 2, joint: head_pitch_joint, index: 1}
+
+  2:
+    name: right_arm
+    motors:
+      - {id: 1, joint: right_wrist_roll_joint, index: 15}
+      - {id: 2, joint: right_wrist_yaw_joint, index: 14}
+      - {id: 3, joint: right_wrist_pitch_joint, index: 13}
+      - {id: 4, joint: right_elbow_yaw_joint, index: 12}
+      - {id: 5, joint: right_elbow_pitch_joint, index: 11}
+      - {id: 6, joint: right_shoulder_roll_joint, index: 10}
+      - {id: 7, joint: right_shoulder_pitch_joint, index: 9}
+
+  3:
+    name: left_leg
+    motors:
+      - {id: 1, joint: left_ankle_pitch_joint, index: 23}
+      - {id: 2, joint: left_ankle_roll_joint, index: 24}
+      - {id: 3, joint: left_knee_pitch_joint, index: 22}
+      - {id: 4, joint: left_hip_yaw_joint, index: 21}
+      - {id: 5, joint: left_hip_roll_joint, index: 20}
+      - {id: 6, joint: left_hip_pitch_joint, index: 19}
+
+  4:
+    name: waist
+    motors:
+      - {id: 1, joint: waist_yaw_joint, index: 18}
+      - {id: 2, joint: waist_pitch_joint, index: 16}
+      - {id: 3, joint: waist_roll_joint, index: 17}
+
+  5:
+    name: right_leg
+    motors:
+      - {id: 1, joint: right_ankle_pitch_joint, index: 29}
+      - {id: 2, joint: right_ankle_roll_joint, index: 30}
+      - {id: 3, joint: right_knee_pitch_joint, index: 28}
+      - {id: 4, joint: right_hip_yaw_joint, index: 27}
+      - {id: 5, joint: right_hip_roll_joint, index: 26}
+      - {id: 6, joint: right_hip_pitch_joint, index: 25}
