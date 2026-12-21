@@ -1,0 +1,13 @@
+[workspace]
+name = "vulcano"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+python = "3.12.*"
+numpy = "*"
+mujoco = ">=3.3"
+pyglfw = "*"
+
+[tasks]
+view = "python viewer.py"
