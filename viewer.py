@@ -599,7 +599,7 @@ def main() -> None:
         mujoco.mj_step(model, data)
 
     channels = yaml.safe_load(CHANNELS_FILE.read_text())["channels"]
-    Viewer(model, data, f"T2 · {path.stem}", channels).run()
+    Viewer(model, data, "vulcano", channels).run()
 
 
 if __name__ == "__main__":
