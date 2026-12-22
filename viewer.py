@@ -1,14 +1,18 @@
 """Minimal MuJoCo viewer for the T2 robot.
 
     pixi run view               # serial model
-    pixi run view-parallel      # parallel (waist/ankle linkage) model
+    python viewer.py --parallel # parallel (waist/ankle linkage) model
 
-The robot floats in an empty space: no floor, no UI, fixed base, no gravity.
+The robot floats in an empty space: no floor, fixed base, no gravity.
 The camera always looks at the robot's centre and can only be rotated:
 
     left-drag      rotate
     double-click   reset view
     Esc / Q        quit
+
+On the right, floating over the background, the motor channels from
+channels.yaml; click a channel to unfold its joints with their motor ID.
+Hovering a channel or a joint highlights its links on the robot.
 """
 
 import argparse
@@ -19,12 +23,330 @@ from pathlib import Path
 import glfw
 import mujoco
 import numpy as np
+import yaml
+from OpenGL import GL
+from PIL import Image, ImageDraw, ImageFont
 
-ROBOT_DIR = Path(__file__).resolve().parent / "robot"
+ROOT = Path(__file__).resolve().parent
+ROBOT_DIR = ROOT / "robot"
+CHANNELS_FILE = ROOT / "channels.yaml"
 MODELS = {False: "T2_31dof.xml", True: "T2_31dof_parallel.xml"}
 
 AZIMUTH0, ELEVATION0 = 135.0, -12.0
-ROT_SPEED = 0.3  # degrees per pixel
+ROT_SPEED = 0.3      # degrees per pixel
+CAM_RATE = 22.0      # camera follow speed (1/s): higher = snappier
+INERTIA_DECAY = 3.5  # how fast a flicked rotation slows down (1/s)
+UI_RATE = 14.0       # speed of every UI transition (1/s)
+
+# The list floats directly over the background: no panel, no lines, no boxes.
+# Sizes are logical pixels (scaled for HiDPI); text is rendered with Pillow
+# into a texture that the GPU blends over the 3D view.
+PANEL_W, TOP_PAD = 330, 72
+CH_ROW_H, J_ROW_H, GROUP_GAP = 46, 31, 10
+PAD, NAME_X, JOINT_X = 30, 30, 58
+CH_FONT, J_FONT = 19, 15
+# Grey levels of the text (0-255), slightly cool-tinted when composited.
+DIM, BASE, BRIGHT = 92, 150, 238
+TINT = np.array([247, 250, 255], np.float32) / 255.0
+HIGHLIGHT_RGBA = np.array([0.42, 0.66, 1.00, 1.0])
+
+FONT_FILES = (                       # first one found wins
+    "/System/Library/Fonts/SFNS.ttf",                                   # macOS
+    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",                # Linux
+    "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+)
+
+
+def rect(x, y, w, h) -> mujoco.MjrRect:
+    return mujoco.MjrRect(int(round(x)), int(round(y)), max(int(round(w)), 1), max(int(round(h)), 1))
+
+
+def approach(cur, target, dt, rate=UI_RATE):
+    """Frame-rate independent exponential smoothing."""
+    return target + (cur - target) * np.exp(-rate * dt)
+
+
+def pretty(name: str) -> str:
+    """left_arm -> Left Arm"""
+    return name.replace("_", " ").title()
+
+
+def pretty_joint(name: str) -> str:
+    """left_wrist_roll_joint -> Wrist Roll (the side is already in the channel name)."""
+    name = name.removesuffix("_joint")
+    for prefix in ("left_", "right_", "aa_"):
+        name = name.removeprefix(prefix)
+    return pretty(name)
+
+
+def load_font(size: int) -> ImageFont.FreeTypeFont:
+    for path in FONT_FILES:
+        if os.path.exists(path):
+            try:
+                font = ImageFont.truetype(path, size)
+                try:
+                    font.set_variation_by_name("Regular")
+                except (OSError, ValueError):
+                    pass
+                return font
+            except OSError:
+                continue
+    return ImageFont.load_default(size=size)
+
+
+class ChannelPanel:
+    """Channel/joint list floating on the right; everything is animated."""
+
+    def __init__(self, model: mujoco.MjModel, channels: dict):
+        self.model = model
+        self.channels = []
+        for num in sorted(channels):
+            ch = channels[num]
+            motors = sorted(ch["motors"], key=lambda mo: mo["id"])
+            self.channels.append({"num": num, "name": pretty(ch["name"]), "motors": motors,
+                                  "joints": [pretty_joint(mo["joint"]) for mo in motors]})
+        n = len(self.channels)
+        self.expanded: set[int] = set()
+        self.open = np.zeros(n)        # animated expansion of each channel, 0..1
+        self.glow = {}                 # row key -> animated hover, 0..1
+        self.scroll = self.scroll_t = 0.0
+        self.hover = None              # ("channel", i) | ("joint", (i, k)) | ("panel",)
+        self.hl = {}                   # geom id -> [t, original matid, original rgba]
+        self._fonts, self._sprites = {}, {}
+        self._key, self._layer = None, None
+        self._tex, self._dirty = None, True
+
+    # -- layout -------------------------------------------------------------
+    @staticmethod
+    def width(s):
+        return round(PANEL_W * s)
+
+    def _rows(self, s):
+        """(kind, payload, top, height, alpha) for every row, top-down from 0."""
+        rows, y = [], 0.0
+        for i, ch in enumerate(self.channels):
+            rows.append(("channel", i, y, CH_ROW_H * s, 1.0))
+            y += CH_ROW_H * s
+            p = self.open[i]
+            if p > 1e-3:
+                n = len(ch["motors"])
+                for k in range(n):
+                    h = J_ROW_H * s * p
+                    # Staggered fade: the first joints appear first.
+                    a = float(np.clip((p - 0.35 * k / n) / 0.65, 0.0, 1.0)) ** 2
+                    rows.append(("joint", (i, k), y, h, a))
+                    y += h
+                y += GROUP_GAP * s * p
+        return rows, y
+
+    def _max_scroll(self, H, s):
+        return max(0.0, self._rows(s)[1] + 24 * s - (H - TOP_PAD * s))
+
+    # -- input (framebuffer coords, origin bottom-left) -----------------------
+    def hit(self, fx, fy, W, H, s):
+        if fx < W - self.width(s):
+            return None
+        y = (H - fy) - TOP_PAD * s + self.scroll    # top-down, in list space
+        for kind, payload, top, h, a in self._rows(s)[0]:
+            if top <= y < top + h and a > 0.5:
+                return (kind, payload)
+        return ("panel",)
+
+    def inside(self, fx, fy, W, H, s) -> bool:
+        return self.hit(fx, fy, W, H, s) is not None
+
+    def clickable(self) -> bool:
+        return bool(self.hover) and self.hover[0] in ("channel", "joint")
+
+    def click(self, target):
+        if target and target[0] == "channel":
+            self.expanded ^= {target[1]}
+
+    def on_scroll(self, dy, H, s):
+        self.scroll_t = float(np.clip(self.scroll_t - dy * 48 * s, 0.0, self._max_scroll(H, s)))
+
+    # -- animation ----------------------------------------------------------
+    def update(self, cursor_fb, W, H, s, dt):
+        self.hover = self.hit(*cursor_fb, W, H, s) if cursor_fb else None
+        for i in range(len(self.channels)):
+            self.open[i] = approach(self.open[i], float(i in self.expanded), dt)
+            if abs(self.open[i] - (i in self.expanded)) < 1e-3:
+                self.open[i] = float(i in self.expanded)
+        self.scroll_t = min(self.scroll_t, self._max_scroll(H, s))
+        self.scroll = approach(self.scroll, self.scroll_t, dt, 18.0)
+        if abs(self.scroll - self.scroll_t) < 0.3:
+            self.scroll = self.scroll_t
+        hk = self.hover[:2] if self.clickable() else None
+        for key in set(self.glow) | ({hk} if hk else set()):
+            t = approach(self.glow.get(key, 0.0), float(key == hk), dt, 18.0)
+            if t < 0.01 and key != hk:
+                self.glow.pop(key, None)
+            else:
+                self.glow[key] = t
+        self._update_highlight(dt)
+
+    def _hovered_joints(self):
+        if not self.clickable():
+            return []
+        kind, payload = self.hover
+        if kind == "channel":
+            return [mo["joint"] for mo in self.channels[payload]["motors"]]
+        i, k = payload
+        return [self.channels[i]["motors"][k]["joint"]]
+
+    def _update_highlight(self, dt):
+        """Fade the links of the hovered joint(s) to the accent colour and back."""
+        m = self.model
+        target = set()
+        for name in self._hovered_joints():
+            jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
+            if jid >= 0:
+                body = m.jnt_bodyid[jid]
+                target |= set(np.flatnonzero((m.geom_bodyid == body) & (m.geom_group == 1)).tolist())
+        for g in target - set(self.hl):
+            mat = m.geom_matid[g]
+            rgba = m.mat_rgba[mat].copy() if mat >= 0 else m.geom_rgba[g].copy()
+            self.hl[g] = [0.0, mat, rgba]
+        for g in list(self.hl):
+            entry = self.hl[g]
+            entry[0] = approach(entry[0], float(g in target), dt)
+            t, mat, rgba = entry
+            if t < 0.01 and g not in target:
+                m.geom_matid[g] = mat
+                m.geom_rgba[g] = rgba if mat < 0 else m.geom_rgba[g]
+                del self.hl[g]
+                continue
+            m.geom_matid[g] = -1
+            m.geom_rgba[g] = rgba + (HIGHLIGHT_RGBA - rgba) * t
+
+    # -- drawing ------------------------------------------------------------
+    def _font(self, size):
+        size = int(round(size))
+        if size not in self._fonts:
+            self._fonts[size] = load_font(size)
+        return self._fonts[size]
+
+    def _sprite(self, text, size):
+        """Alpha mask of a string, anchored left-middle; cached."""
+        key = (text, int(round(size)))
+        if key not in self._sprites:
+            font = self._font(size)
+            l, t, r, b = font.getbbox(text, anchor="lm")
+            img = Image.new("L", (r - l + 2, b - t + 2), 0)
+            ImageDraw.Draw(img).text((1 - l, 1 - t), text, font=font, fill=255, anchor="lm")
+            self._sprites[key] = (np.asarray(img, np.float32) / 255.0, l - 1, t - 1)
+        return self._sprites[key]
+
+    def _items(self, W, H, s):
+        """Every string to draw: (sprite, x, y, grey level, opacity)."""
+        x0 = W - self.width(s)
+        top0 = TOP_PAD * s - self.scroll
+        fade = 28 * s                    # rows dissolve near the top/bottom edges
+        items = []
+        for kind, payload, top, h, a in self._rows(s)[0]:
+            cy = top0 + top + h / 2
+            edge = min(cy - (TOP_PAD * s - fade), H - cy) / fade
+            a *= float(np.clip(edge, 0.0, 1.0))
+            if a <= 0.01:
+                continue
+            g = self.glow.get((kind, payload), 0.0)
+            if kind == "channel":
+                i = payload
+                ch = self.channels[i]
+                on = max(g, self.open[i])
+                items.append((self._sprite(str(ch["num"]), CH_FONT * s), x0 + PAD * s, cy,
+                              DIM + (BASE - DIM) * on, a))
+                items.append((self._sprite(ch["name"], CH_FONT * s), x0 + (PAD + NAME_X) * s, cy,
+                              BASE + (BRIGHT - BASE) * on, a))
+            else:
+                i, k = payload
+                mo = self.channels[i]["motors"][k]
+                items.append((self._sprite(str(mo["id"]), J_FONT * s), x0 + (PAD + NAME_X) * s, cy,
+                              DIM + (BASE - DIM) * g, a))
+                items.append((self._sprite(self.channels[i]["joints"][k], J_FONT * s),
+                              x0 + (PAD + JOINT_X) * s, cy, BASE - 18 + (BRIGHT - BASE + 18) * g, a))
+        return items
+
+    def _compose(self, W, H, s):
+        """Premultiplied RGBA text layer over its bounding box; cached while static."""
+        items = self._items(W, H, s)
+        key = (W, H, s, tuple((id(sp), round(x), round(y), round(v), round(a * 64))
+                              for sp, x, y, v, a in items))
+        if key == self._key:
+            return self._layer
+        placed = []
+        for (mask, dx, dy), x, y, v, a in items:
+            px, py = int(round(x + dx)), int(round(y + dy))
+            placed.append((mask, px, py, v, a))
+        layer = None
+        if placed:
+            l = max(min(p[1] for p in placed), 0)
+            t = max(min(p[2] for p in placed), 0)
+            r = min(max(p[1] + p[0].shape[1] for p in placed), W)
+            b = min(max(p[2] + p[0].shape[0] for p in placed), H)
+            if r > l and b > t:
+                A = np.zeros((b - t, r - l), np.float32)
+                P = np.zeros((b - t, r - l), np.float32)
+                for mask, px, py, v, a in placed:
+                    y0, x0 = max(py, t), max(px, l)
+                    y1, x1 = min(py + mask.shape[0], b), min(px + mask.shape[1], r)
+                    if y1 <= y0 or x1 <= x0:
+                        continue
+                    mk = mask[y0 - py:y1 - py, x0 - px:x1 - px] * a
+                    sl = (slice(y0 - t, y1 - t), slice(x0 - l, x1 - l))
+                    A[sl] = np.maximum(A[sl], mk)
+                    P[sl] = np.maximum(P[sl], mk * v)
+                rgba = np.empty((b - t, r - l, 4), np.uint8)    # premultiplied
+                rgba[..., :3] = np.round(P[..., None] * TINT)
+                rgba[..., 3] = np.round(A * 255)
+                layer = (l, H - b, np.ascontiguousarray(rgba[::-1]))  # bottom-up, like OpenGL
+        self._key, self._layer = key, layer
+        self._dirty = True
+        return layer
+
+    def draw(self, W, H, s):
+        """Blend the text layer over the frame on the GPU (no read-back)."""
+        layer = self._compose(W, H, s)
+        if layer is None:
+            return
+        x, y, rgba = layer
+        h, w = rgba.shape[:2]
+        GL.glPushAttrib(GL.GL_ALL_ATTRIB_BITS)
+        if self._tex is None:
+            self._tex = GL.glGenTextures(1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._tex)
+        if self._dirty:
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, rgba)
+            self._dirty = False
+        GL.glViewport(0, 0, W, H)
+        GL.glMatrixMode(GL.GL_PROJECTION); GL.glPushMatrix(); GL.glLoadIdentity()
+        GL.glOrtho(0, W, 0, H, -1, 1)
+        GL.glMatrixMode(GL.GL_MODELVIEW); GL.glPushMatrix(); GL.glLoadIdentity()
+        for cap in (GL.GL_DEPTH_TEST, GL.GL_LIGHTING, GL.GL_CULL_FACE, GL.GL_SCISSOR_TEST):
+            GL.glDisable(cap)
+        GL.glEnable(GL.GL_TEXTURE_2D)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glTexEnvi(GL.GL_TEXTURE_ENV, GL.GL_TEXTURE_ENV_MODE, GL.GL_REPLACE)
+        GL.glColor4f(1, 1, 1, 1)
+        GL.glBegin(GL.GL_QUADS)
+        for u, v in ((0, 0), (1, 0), (1, 1), (0, 1)):
+            GL.glTexCoord2f(u, v); GL.glVertex2f(x + u * w, y + v * h)
+        GL.glEnd()
+        GL.glMatrixMode(GL.GL_PROJECTION); GL.glPopMatrix()
+        GL.glMatrixMode(GL.GL_MODELVIEW); GL.glPopMatrix()
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        GL.glPopAttrib()
+
+    def free(self):
+        if self._tex is not None:
+            GL.glDeleteTextures([self._tex])
+            self._tex = None
 
 
 def build_model(path: Path) -> mujoco.MjModel:
@@ -80,20 +402,23 @@ def build_model(path: Path) -> mujoco.MjModel:
 
 
 class Viewer:
-    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, title: str):
+    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, title: str, channels: dict):
         self.model, self.data = model, data
 
         if not glfw.init():
             raise RuntimeError("GLFW init failed")
         glfw.window_hint(glfw.SAMPLES, 8)
-        self.window = glfw.create_window(1000, 1000, title, None, None)
+        self.window = glfw.create_window(1300, 1000, title, None, None)
         if not self.window:
             raise RuntimeError("could not open window")
         glfw.make_context_current(self.window)
         glfw.swap_interval(1)
+        self.hand = glfw.create_standard_cursor(glfw.HAND_CURSOR)
+        self._cursor_is_hand = False
 
         self.scene = mujoco.MjvScene(model, maxgeom=2000)
         self.ctx = mujoco.MjrContext(model, mujoco.mjtFontScale.mjFONTSCALE_100)
+        self.panel = ChannelPanel(model, channels)
         self.opt = mujoco.MjvOption()
         self.opt.sitegroup[:] = 0          # hide sites (imu, linkage anchors)
         self.opt.geomgroup[:] = 0
@@ -110,14 +435,21 @@ class Viewer:
         ext = hi - lo
         size = max(ext[2], np.linalg.norm(ext[:2]))
         fovy = np.deg2rad(model.vis.global_.fovy)
-        self.cam.distance = 0.5 * size / np.tan(0.5 * fovy) / 0.85
-        self.reset_view()
+        self.base_distance = 0.5 * size / np.tan(0.5 * fovy) / 0.85
+        self.cam.distance = self.base_distance
+        # The camera smoothly follows these targets; drag moves the targets.
+        self.az_t, self.el_t = AZIMUTH0, ELEVATION0
+        self.cam.azimuth, self.cam.elevation = AZIMUTH0, ELEVATION0
+        self.vel = np.zeros(2)             # inertia after a flick (deg/s)
+        self._drag_acc = np.zeros(2)       # rotation dragged since the last frame
+        self._last_move = 0.0
 
         self.dragging = False
         self.last = (0.0, 0.0)
         glfw.set_mouse_button_callback(self.window, self._on_button)
         glfw.set_cursor_pos_callback(self.window, self._on_move)
         glfw.set_key_callback(self.window, self._on_key)
+        glfw.set_scroll_callback(self.window, self._on_scroll)
 
     def _robot_bbox(self) -> tuple[np.ndarray, np.ndarray]:
         # Bounding box of the visual geoms (centres padded by their bounding radius).
@@ -126,20 +458,47 @@ class Viewer:
         return (pts - r).min(0), (pts + r).max(0)
 
     def reset_view(self):
-        self.cam.azimuth, self.cam.elevation = AZIMUTH0, ELEVATION0
+        # Glide back along the shortest way round.
+        self.az_t = AZIMUTH0 + 360.0 * round((self.az_t - AZIMUTH0) / 360.0)
+        self.el_t = ELEVATION0
+        self.vel[:] = 0.0
+
+    def _frame(self):
+        """Framebuffer size and pixel ratio (framebuffer px per window px)."""
+        W, H = glfw.get_framebuffer_size(self.window)
+        ww = max(glfw.get_window_size(self.window)[0], 1)
+        return W, H, W / ww
+
+    def _cursor_fb(self):
+        W, H, s = self._frame()
+        x, y = glfw.get_cursor_pos(self.window)
+        return x * s, H - y * s
+
+    def _on_scroll(self, win, dx, dy):
+        W, H, s = self._frame()
+        if self.panel.inside(*self._cursor_fb(), W, H, s):
+            self.panel.on_scroll(dy, H, s)
 
     def _on_button(self, win, button, action, mods):
         if button != glfw.MOUSE_BUTTON_LEFT:
             return
         if action == glfw.PRESS:
+            W, H, s = self._frame()
+            target = self.panel.hit(*self._cursor_fb(), W, H, s)
+            if target is not None:      # click on the list: no rotation
+                self.panel.click(target)
+                return
             now = glfw.get_time()
             if now - getattr(self, "_last_click", -1.0) < 0.3:
                 self.reset_view()
             self._last_click = now
             self.dragging = True
+            self.vel[:] = 0.0
             self.last = glfw.get_cursor_pos(win)
-        elif action == glfw.RELEASE:
+        elif action == glfw.RELEASE and self.dragging:
             self.dragging = False
+            if glfw.get_time() - self._last_move > 0.06:   # released while still
+                self.vel[:] = 0.0
 
     def _on_move(self, win, x, y):
         if not self.dragging:
@@ -147,8 +506,11 @@ class Viewer:
         dx, dy = x - self.last[0], y - self.last[1]
         self.last = (x, y)
         # Orbit only: lookat and distance never change.
-        self.cam.azimuth = (self.cam.azimuth - ROT_SPEED * dx) % 360.0
-        self.cam.elevation = float(np.clip(self.cam.elevation - ROT_SPEED * dy, -89.0, 89.0))
+        d = np.array([-ROT_SPEED * dx, -ROT_SPEED * dy])
+        self.az_t += d[0]
+        self.el_t = float(np.clip(self.el_t + d[1], -89.0, 89.0))
+        self._drag_acc += d
+        self._last_move = glfw.get_time()
 
     def _on_key(self, win, key, scancode, action, mods):
         if action == glfw.PRESS and key in (glfw.KEY_ESCAPE, glfw.KEY_Q):
@@ -162,24 +524,63 @@ class Viewer:
             os._exit(130)
         self._stopping = True
 
+    def _animate_camera(self, dt):
+        if self.dragging:
+            v = self._drag_acc / max(dt, 1e-3)
+            self.vel = 0.6 * self.vel + 0.4 * v
+        else:
+            self.az_t += self.vel[0] * dt
+            self.el_t = float(np.clip(self.el_t + self.vel[1] * dt, -89.0, 89.0))
+            self.vel *= np.exp(-INERTIA_DECAY * dt)
+        self._drag_acc[:] = 0.0
+        self.cam.azimuth = approach(self.cam.azimuth, self.az_t, dt, CAM_RATE)
+        self.cam.elevation = approach(self.cam.elevation, self.el_t, dt, CAM_RATE)
+
+    def _draw(self, W, H, s):
+        m, d = self.model, self.data
+        # One full-window pass (continuous background, no seams). The robot is
+        # centred in the space left of the list by shifting the frustum.
+        view_w = max(W - self.panel.width(s), 1)
+        self.cam.distance = self.base_distance * max(1.0, H / view_w)   # fovy is vertical
+        mujoco.mjv_updateScene(m, d, self.opt, self.pert, self.cam,
+                               mujoco.mjtCatBit.mjCAT_ALL, self.scene)
+        for c in self.scene.camera:
+            half_w = 0.5 * (c.frustum_top - c.frustum_bottom) * W / H
+            c.frustum_width = half_w
+            c.frustum_center = half_w * (1.0 - view_w / W)
+        mujoco.mjr_render(rect(0, 0, W, H), self.scene, self.ctx)
+        self.panel.draw(W, H, s)
+
+    def _update_cursor(self):
+        want = self.panel.clickable()
+        if want != self._cursor_is_hand:
+            glfw.set_cursor(self.window, self.hand if want else None)
+            self._cursor_is_hand = want
+
     def run(self):
         m, d = self.model, self.data
         self._stopping = False
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
+        t_prev = glfw.get_time()
         while not (self._stopping or glfw.window_should_close(self.window)):
+            now = glfw.get_time()
+            dt = min(now - t_prev, 0.1)
+            t_prev = now
             # Keep the physics ticking in real time so the pose stays settled.
             t0 = d.time
             while d.time - t0 < 1.0 / 60.0:
                 mujoco.mj_step(m, d)
 
-            w, h = glfw.get_framebuffer_size(self.window)
-            viewport = mujoco.MjrRect(0, 0, w, h)
-            mujoco.mjv_updateScene(m, d, self.opt, self.pert, self.cam,
-                                   mujoco.mjtCatBit.mjCAT_ALL, self.scene)
-            mujoco.mjr_render(viewport, self.scene, self.ctx)
+            W, H, s = self._frame()
+            hovered = glfw.get_window_attrib(self.window, glfw.HOVERED) and not self.dragging
+            self.panel.update(self._cursor_fb() if hovered else None, W, H, s, dt)
+            self._update_cursor()
+            self._animate_camera(dt)
+            self._draw(W, H, s)
             glfw.swap_buffers(self.window)
             glfw.poll_events()
+        self.panel.free()
         self.ctx.free()
         glfw.destroy_window(self.window)
         glfw.terminate()
@@ -197,7 +598,8 @@ def main() -> None:
     for _ in range(1000):  # settle the closed loops before showing anything
         mujoco.mj_step(model, data)
 
-    Viewer(model, data, f"T2 · {path.stem}").run()
+    channels = yaml.safe_load(CHANNELS_FILE.read_text())["channels"]
+    Viewer(model, data, f"T2 · {path.stem}", channels).run()
 
 
 if __name__ == "__main__":

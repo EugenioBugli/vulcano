@@ -8,6 +8,9 @@ python = "3.12.*"
 numpy = "*"
 mujoco = ">=3.3"
 pyglfw = "*"
+pyyaml = "*"
+pillow = "*"
+pyopengl = ">=4.0.0,<5"
 
 [tasks]
 view = "python viewer.py"
