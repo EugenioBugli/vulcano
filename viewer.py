@@ -60,11 +60,14 @@ INFO_PLACEHOLDER = "—"
 INFO_ROWS = (("Firmware",),
              ("Connection", "Battery"),
              ("Mode", "Errors"),
-             ("Wi-Fi", "Uptime"))
+             ("Wi-Fi", "Uptime"),
+             ("Resolution", "Waist camera"))
 INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
                "Mode": INFO_PLACEHOLDER, "Errors": "#",
-               "Wi-Fi": INFO_PLACEHOLDER, "Uptime": INFO_PLACEHOLDER}
+               "Wi-Fi": INFO_PLACEHOLDER, "Uptime": INFO_PLACEHOLDER,
+               "Resolution": "# X #", "Waist camera": INFO_PLACEHOLDER}
 CELL_H, HEAD_GAP = 54, 34
+SECTION_TITLE, SECTION_H = "JOINTS", 40     # pinned title between header and list
 LABEL_FONT, VALUE_FONT, INFO_FONT = 11, 17, 14
 LABEL_GREY, VALUE_GREY = 112, 205
 # Per-motor readings on each joint row, right-aligned at these x (from the panel's
@@ -79,6 +82,7 @@ UNKNOWN_RGB = (150, 150, 150)
 DIM, BASE, BRIGHT = 92, 150, 238
 TINT = np.array([247, 250, 255], np.float32) / 255.0
 HIGHLIGHT_RGBA = np.array([0.42, 0.66, 1.00, 1.0])
+BG_RGB = [21 / 255, 23 / 255, 29 / 255]     # flat background colour
 
 FONT_FILES = (                       # first one found wins
     "/System/Library/Fonts/SFNS.ttf",                                   # macOS
@@ -203,8 +207,8 @@ class ChannelPanel:
         return rows, y
 
     def list_top(self, s):
-        """Top edge (top-down px) of the scrolling list, under the status header."""
-        return (TOP_PAD + len(INFO_ROWS) * CELL_H + HEAD_GAP) * s
+        """Top edge (top-down px) of the scrolling list, under the header and its title."""
+        return (TOP_PAD + len(INFO_ROWS) * CELL_H + HEAD_GAP + SECTION_H) * s
 
     def _max_scroll(self, H, s):
         view = H - self.list_top(s)
@@ -361,7 +365,7 @@ class ChannelPanel:
         items = []
         for kind, payload, top, h, a in self._rows(s)[0]:
             cy = top0 + top + h / 2
-            edge = min(cy - (self.list_top(s) - fade), H - cy) / fade
+            edge = min((cy - self.list_top(s) + 4 * s) / (22 * s), (H - cy) / fade)
             a *= float(np.clip(edge, 0.0, 1.0))
             if a <= 0.01:
                 continue
@@ -388,6 +392,10 @@ class ChannelPanel:
                     rgb = VOLT_RGB if field == "voltage" else temp_rgb(value)
                     lum = 0.78 + 0.22 * g                                # brighter on hover
                     items.append((sp, x, cy, tuple(c * lum for c in rgb), a))
+        title = self._sprite(SECTION_TITLE, LABEL_FONT * s)
+        title_y = self.list_top(s) - (SECTION_H - 12) * s
+        title_x = self._centre(title, x0 + (PAD + RIGHT_X) / 2 * s)   # centred like Firmware
+        items.append((title, title_x, title_y, LABEL_GREY, 1.0))
         return items + self._info_items(x0, H, s)
 
     @staticmethod
@@ -520,12 +528,11 @@ def build_model(path: Path) -> mujoco.MjModel:
     for t in list(spec.textures):
         spec.delete(t)
 
-    # Soft vertical gradient as background.
+    # Flat background: a skybox of one colour.
     spec.add_texture(
         name="sky", type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
-        builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
-        rgb1=[0.20, 0.22, 0.27], rgb2=[0.04, 0.045, 0.06],
-        width=512, height=512,
+        builtin=mujoco.mjtBuiltin.mjBUILTIN_FLAT,
+        rgb1=BG_RGB, rgb2=BG_RGB, width=8, height=8,
     )
 
     # Three-point lighting.
