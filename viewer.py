@@ -13,6 +13,10 @@ The camera always looks at the robot's centre and can only be rotated:
 On the right, floating over the background, the motor channels from
 channels.yaml; click a channel to unfold its joints with their motor ID.
 Hovering a channel or a joint highlights its links on the robot.
+
+Click a link on the robot (or a joint in the list) to select its joint:
+it stays highlighted and the list opens on it. Click on empty space to
+deselect.
 """
 
 import argparse
@@ -107,12 +111,19 @@ class ChannelPanel:
             motors = sorted(ch["motors"], key=lambda mo: mo["id"])
             self.channels.append({"num": num, "name": pretty(ch["name"]), "motors": motors,
                                   "joints": [pretty_joint(mo["joint"]) for mo in motors]})
+        # joint name -> (channel index, row index)
+        self.index = {mo["joint"]: (i, k) for i, ch in enumerate(self.channels)
+                      for k, mo in enumerate(ch["motors"])}
         n = len(self.channels)
         self.expanded: set[int] = set()
+        self.auto_open: set[int] = set()   # channels opened by a selection, not by hand
         self.open = np.zeros(n)        # animated expansion of each channel, 0..1
         self.glow = {}                 # row key -> animated hover, 0..1
         self.scroll = self.scroll_t = 0.0
         self.hover = None              # ("channel", i) | ("joint", (i, k)) | ("panel",)
+        self.robot_hover = None        # joint under the cursor on the robot
+        self.selected = None           # selected joint name
+        self._reveal = None            # (i, k) to scroll into view
         self.hl = {}                   # geom id -> [t, original matid, original rgba]
         self._fonts, self._sprites = {}, {}
         self._key, self._layer = None, None
@@ -123,13 +134,15 @@ class ChannelPanel:
     def width(s):
         return round(PANEL_W * s)
 
-    def _rows(self, s):
-        """(kind, payload, top, height, alpha) for every row, top-down from 0."""
+    def _rows(self, s, final=False):
+        """(kind, payload, top, height, alpha) for every row, top-down from 0.
+
+        final=True lays out the state the animation is heading to."""
         rows, y = [], 0.0
         for i, ch in enumerate(self.channels):
             rows.append(("channel", i, y, CH_ROW_H * s, 1.0))
             y += CH_ROW_H * s
-            p = self.open[i]
+            p = float(i in self.expanded) if final else self.open[i]
             if p > 1e-3:
                 n = len(ch["motors"])
                 for k in range(n):
@@ -142,7 +155,7 @@ class ChannelPanel:
         return rows, y
 
     def _max_scroll(self, H, s):
-        return max(0.0, self._rows(s)[1] + 24 * s - (H - TOP_PAD * s))
+        return max(0.0, self._rows(s, final=True)[1] + 24 * s - (H - TOP_PAD * s))
 
     # -- input (framebuffer coords, origin bottom-left) -----------------------
     def hit(self, fx, fy, W, H, s):
@@ -163,6 +176,46 @@ class ChannelPanel:
     def click(self, target):
         if target and target[0] == "channel":
             self.expanded ^= {target[1]}
+            self.auto_open.discard(target[1])      # now it is the user's choice
+        elif target and target[0] == "joint":
+            i, k = target[1]
+            joint = self.channels[i]["motors"][k]["joint"]
+            self.select(None if joint == self.selected else joint, reveal=False)
+
+    def select(self, joint, reveal=True):
+        """Select a joint (None deselects); open its channel and scroll to it."""
+        if joint not in self.index:
+            joint = None
+        if joint == self.selected:
+            return
+        self.selected = joint
+        # Close the channels a previous selection opened, unless the new joint is in them.
+        keep = {self.index[joint][0]} if joint else set()
+        self.expanded -= self.auto_open - keep
+        self.auto_open &= keep
+        if joint is None:
+            print("deselected", flush=True)
+            return
+        i, k = self.index[joint]
+        ch, mo = self.channels[i], self.channels[i]["motors"][k]
+        print(f"selected {joint}: channel {ch['num']} ({ch['name']}), "
+              f"id {mo['id']}, index {mo.get('index')}", flush=True)
+        if reveal:
+            if i not in self.expanded:
+                self.auto_open.add(i)
+            self.expanded.add(i)
+            self._reveal = (i, k)
+
+    def _scroll_to(self, i, k, H, s):
+        for kind, payload, top, h, _ in self._rows(s, final=True)[0]:
+            if kind == "joint" and payload == (i, k):
+                view, margin = H - TOP_PAD * s, 2 * CH_ROW_H * s
+                if top - margin < self.scroll_t:
+                    self.scroll_t = top - margin
+                elif top + h + margin > self.scroll_t + view:
+                    self.scroll_t = top + h + margin - view
+                self.scroll_t = float(np.clip(self.scroll_t, 0.0, self._max_scroll(H, s)))
+                return
 
     def on_scroll(self, dy, H, s):
         self.scroll_t = float(np.clip(self.scroll_t - dy * 48 * s, 0.0, self._max_scroll(H, s)))
@@ -174,33 +227,39 @@ class ChannelPanel:
             self.open[i] = approach(self.open[i], float(i in self.expanded), dt)
             if abs(self.open[i] - (i in self.expanded)) < 1e-3:
                 self.open[i] = float(i in self.expanded)
+        if self._reveal is not None:
+            self._scroll_to(*self._reveal, H, s)
+            self._reveal = None
         self.scroll_t = min(self.scroll_t, self._max_scroll(H, s))
         self.scroll = approach(self.scroll, self.scroll_t, dt, 18.0)
         if abs(self.scroll - self.scroll_t) < 0.3:
             self.scroll = self.scroll_t
-        hk = self.hover[:2] if self.clickable() else None
-        for key in set(self.glow) | ({hk} if hk else set()):
-            t = approach(self.glow.get(key, 0.0), float(key == hk), dt, 18.0)
-            if t < 0.01 and key != hk:
+        lit = {self.hover[:2]} if self.clickable() else set()
+        lit |= {("joint", self.index[j]) for j in (self.robot_hover, self.selected) if j}
+        for key in set(self.glow) | lit:
+            t = approach(self.glow.get(key, 0.0), float(key in lit), dt, 18.0)
+            if t < 0.01 and key not in lit:
                 self.glow.pop(key, None)
             else:
                 self.glow[key] = t
         self._update_highlight(dt)
 
-    def _hovered_joints(self):
+    def _lit_joints(self):
+        """Joints whose links are highlighted: hovered (list or robot) and selected."""
+        joints = [j for j in (self.robot_hover, self.selected) if j]
         if not self.clickable():
-            return []
+            return joints
         kind, payload = self.hover
         if kind == "channel":
-            return [mo["joint"] for mo in self.channels[payload]["motors"]]
+            return joints + [mo["joint"] for mo in self.channels[payload]["motors"]]
         i, k = payload
-        return [self.channels[i]["motors"][k]["joint"]]
+        return joints + [self.channels[i]["motors"][k]["joint"]]
 
     def _update_highlight(self, dt):
         """Fade the links of the hovered joint(s) to the accent colour and back."""
         m = self.model
         target = set()
-        for name in self._hovered_joints():
+        for name in self._lit_joints():
             jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
             if jid >= 0:
                 body = m.jnt_bodyid[jid]
@@ -424,6 +483,8 @@ class Viewer:
         self.opt.geomgroup[:] = 0
         self.opt.geomgroup[1] = 1          # visual meshes only
         self.pert = mujoco.MjvPerturb()
+        self.pick_groups = self.opt.geomgroup.astype(np.uint8)   # pick what is drawn
+        self.body_joint = self._body_joints()
 
         mujoco.mj_forward(model, data)
         self.cam = mujoco.MjvCamera()
@@ -446,6 +507,7 @@ class Viewer:
 
         self.dragging = False
         self.last = (0.0, 0.0)
+        self.press = (0.0, 0.0)
         glfw.set_mouse_button_callback(self.window, self._on_button)
         glfw.set_cursor_pos_callback(self.window, self._on_move)
         glfw.set_key_callback(self.window, self._on_key)
@@ -456,6 +518,42 @@ class Viewer:
         vis = self.model.geom_group == 1
         pts, r = self.data.geom_xpos[vis], self.model.geom_rbound[vis][:, None]
         return (pts - r).min(0), (pts + r).max(0)
+
+    def _body_joints(self) -> list:
+        """For every body, the listed joint that moves it (walking up the tree)."""
+        m, known = self.model, self.panel.index
+        out = []
+        for b in range(m.nbody):
+            joint, cur = None, b
+            while cur > 0 and joint is None:
+                adr, num = m.body_jntadr[cur], m.body_jntnum[cur]
+                joint = next((m.joint(j).name for j in range(adr, adr + num)
+                              if m.joint(j).name in known), None)
+                cur = m.body_parentid[cur]
+            out.append(joint)
+        return out
+
+    def _pick(self):
+        """Listed joint whose link is under the cursor, or None.
+
+        Casts a ray through the cursor using the camera of the last frame
+        (including the frustum shift that keeps the robot left of the list)."""
+        c = self.scene.camera[0]
+        if c.frustum_near <= 0:
+            return None
+        W, H, s = self._frame()
+        fx, fy = self._cursor_fb()
+        if not (0 <= fx < W and 0 <= fy < H) or self.panel.inside(fx, fy, W, H, s):
+            return None
+        fwd, up = np.asarray(c.forward, float), np.asarray(c.up, float)
+        x = c.frustum_center + (2.0 * fx / W - 1.0) * c.frustum_width
+        y = c.frustum_bottom + fy / H * (c.frustum_top - c.frustum_bottom)
+        vec = c.frustum_near * fwd + x * np.cross(fwd, up) + y * up
+        geom = np.array([-1], np.int32)
+        if mujoco.mj_ray(self.model, self.data, np.asarray(c.pos, float), vec,
+                         self.pick_groups, True, -1, geom) < 0 or geom[0] < 0:
+            return None
+        return self.body_joint[self.model.geom_bodyid[geom[0]]]
 
     def reset_view(self):
         # Glide back along the shortest way round.
@@ -494,9 +592,12 @@ class Viewer:
             self._last_click = now
             self.dragging = True
             self.vel[:] = 0.0
-            self.last = glfw.get_cursor_pos(win)
+            self.last = self.press = glfw.get_cursor_pos(win)
         elif action == glfw.RELEASE and self.dragging:
             self.dragging = False
+            x, y = glfw.get_cursor_pos(win)
+            if np.hypot(x - self.press[0], y - self.press[1]) < 4:   # a click, not a drag
+                self.panel.select(self._pick())
             if glfw.get_time() - self._last_move > 0.06:   # released while still
                 self.vel[:] = 0.0
 
@@ -552,7 +653,7 @@ class Viewer:
         self.panel.draw(W, H, s)
 
     def _update_cursor(self):
-        want = self.panel.clickable()
+        want = self.panel.clickable() or self.panel.robot_hover is not None
         if want != self._cursor_is_hand:
             glfw.set_cursor(self.window, self.hand if want else None)
             self._cursor_is_hand = want
@@ -574,6 +675,7 @@ class Viewer:
 
             W, H, s = self._frame()
             hovered = glfw.get_window_attrib(self.window, glfw.HOVERED) and not self.dragging
+            self.panel.robot_hover = self._pick() if hovered else None
             self.panel.update(self._cursor_fb() if hovered else None, W, H, s, dt)
             self._update_cursor()
             self._animate_camera(dt)
