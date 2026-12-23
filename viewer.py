@@ -12,6 +12,7 @@ The camera always looks at the robot's centre and can only be rotated:
 
 On the right, floating over the background, the motor channels from
 channels.yaml; click a channel to unfold its joints with their motor ID.
+Above them, pinned to the top, the robot status (placeholders for now).
 Hovering a channel or a joint highlights its links on the robot.
 
 Click a link on the robot (or a joint in the list) to select its joint:
@@ -45,10 +46,35 @@ UI_RATE = 14.0       # speed of every UI transition (1/s)
 # The list floats directly over the background: no panel, no lines, no boxes.
 # Sizes are logical pixels (scaled for HiDPI); text is rendered with Pillow
 # into a texture that the GPU blends over the 3D view.
-PANEL_W, TOP_PAD = 330, 72
-CH_ROW_H, J_ROW_H, GROUP_GAP = 46, 31, 10
-PAD, NAME_X, JOINT_X = 30, 30, 58
-CH_FONT, J_FONT = 19, 15
+PANEL_W, TOP_PAD = 400, 64
+CH_ROW_H, J_ROW_H, GROUP_GAP = 44, 30, 12
+PAD, NAME_X, JOINT_X = 36, 30, 58
+CH_FONT, J_FONT = 18, 15
+# Everything in the column hangs off two edges: x = PAD (left) and RIGHT_X (right).
+RIGHT_X = PANEL_W - 48
+# Robot status header pinned above the list. Values are placeholders until
+# they are read from the robot.
+INFO_PLACEHOLDER = "—"
+# Header: rows of label-over-value cells, each centred in its share of the
+# column (a one-cell row spans the whole width).
+INFO_ROWS = (("Firmware",),
+             ("Connection", "Battery"),
+             ("Mode", "Errors"),
+             ("Wi-Fi", "Uptime"))
+INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
+               "Mode": INFO_PLACEHOLDER, "Errors": "#",
+               "Wi-Fi": INFO_PLACEHOLDER, "Uptime": INFO_PLACEHOLDER}
+CELL_H, HEAD_GAP = 54, 34
+LABEL_FONT, VALUE_FONT, INFO_FONT = 11, 17, 14
+LABEL_GREY, VALUE_GREY = 112, 205
+# Per-motor readings on each joint row, right-aligned at these x (from the panel's
+# left edge). Values are numbers (°C, V) or None while unknown.
+MOTOR_FIELDS = {"temp": RIGHT_X - 66, "voltage": RIGHT_X}
+VOLT_RGB = (236, 204, 96)                         # voltage: always yellow
+# Temperature colour: green up to TEMP_OK, yellow at TEMP_WARM, red from TEMP_HOT (°C).
+TEMP_OK, TEMP_WARM, TEMP_HOT = 40.0, 60.0, 80.0
+TEMP_RGB = ((112, 206, 132), (236, 204, 96), (238, 96, 86))
+UNKNOWN_RGB = (150, 150, 150)
 # Grey levels of the text (0-255), slightly cool-tinted when composited.
 DIM, BASE, BRIGHT = 92, 150, 238
 TINT = np.array([247, 250, 255], np.float32) / 255.0
@@ -70,6 +96,25 @@ def rect(x, y, w, h) -> mujoco.MjrRect:
 def approach(cur, target, dt, rate=UI_RATE):
     """Frame-rate independent exponential smoothing."""
     return target + (cur - target) * np.exp(-rate * dt)
+
+
+def temp_rgb(t):
+    """Green -> yellow -> red with temperature; grey when unknown."""
+    if t is None:
+        return UNKNOWN_RGB
+    g, y, r = (np.array(c, float) for c in TEMP_RGB)
+    if t <= TEMP_WARM:
+        c = g + (y - g) * np.clip((t - TEMP_OK) / (TEMP_WARM - TEMP_OK), 0.0, 1.0)
+    else:
+        c = y + (r - y) * np.clip((t - TEMP_WARM) / (TEMP_HOT - TEMP_WARM), 0.0, 1.0)
+    return tuple(c)
+
+
+def motor_text(field, value):
+    unit = "°C" if field == "temp" else "V"
+    if value is None:
+        return f"# {unit}"
+    return f"{value:.0f} {unit}" if field == "temp" else f"{value:.1f} {unit}"
 
 
 def pretty(name: str) -> str:
@@ -125,6 +170,9 @@ class ChannelPanel:
         self.selected = None           # selected joint name
         self._reveal = None            # (i, k) to scroll into view
         self.hl = {}                   # geom id -> [t, original matid, original rgba]
+        self.info = dict(INFO_FIELDS)  # robot status, label -> text
+        # joint name -> {"temp": ..., "voltage": ...}, shown next to the joint name
+        self.motor_info = {j: {f: None for f in MOTOR_FIELDS} for j in self.index}
         self._fonts, self._sprites = {}, {}
         self._key, self._layer = None, None
         self._tex, self._dirty = None, True
@@ -154,14 +202,21 @@ class ChannelPanel:
                 y += GROUP_GAP * s * p
         return rows, y
 
+    def list_top(self, s):
+        """Top edge (top-down px) of the scrolling list, under the status header."""
+        return (TOP_PAD + len(INFO_ROWS) * CELL_H + HEAD_GAP) * s
+
     def _max_scroll(self, H, s):
-        return max(0.0, self._rows(s, final=True)[1] + 24 * s - (H - TOP_PAD * s))
+        view = H - self.list_top(s)
+        return max(0.0, self._rows(s, final=True)[1] + 24 * s - view)
 
     # -- input (framebuffer coords, origin bottom-left) -----------------------
     def hit(self, fx, fy, W, H, s):
         if fx < W - self.width(s):
             return None
-        y = (H - fy) - TOP_PAD * s + self.scroll    # top-down, in list space
+        if H - fy < self.list_top(s):               # status header: not clickable
+            return ("panel",)
+        y = (H - fy) - self.list_top(s) + self.scroll   # top-down, in list space
         for kind, payload, top, h, a in self._rows(s)[0]:
             if top <= y < top + h and a > 0.5:
                 return (kind, payload)
@@ -209,7 +264,7 @@ class ChannelPanel:
     def _scroll_to(self, i, k, H, s):
         for kind, payload, top, h, _ in self._rows(s, final=True)[0]:
             if kind == "joint" and payload == (i, k):
-                view, margin = H - TOP_PAD * s, 2 * CH_ROW_H * s
+                view, margin = H - self.list_top(s), 2 * CH_ROW_H * s
                 if top - margin < self.scroll_t:
                     self.scroll_t = top - margin
                 elif top + h + margin > self.scroll_t + view:
@@ -301,12 +356,12 @@ class ChannelPanel:
     def _items(self, W, H, s):
         """Every string to draw: (sprite, x, y, grey level, opacity)."""
         x0 = W - self.width(s)
-        top0 = TOP_PAD * s - self.scroll
+        top0 = self.list_top(s) - self.scroll
         fade = 28 * s                    # rows dissolve near the top/bottom edges
         items = []
         for kind, payload, top, h, a in self._rows(s)[0]:
             cy = top0 + top + h / 2
-            edge = min(cy - (TOP_PAD * s - fade), H - cy) / fade
+            edge = min(cy - (self.list_top(s) - fade), H - cy) / fade
             a *= float(np.clip(edge, 0.0, 1.0))
             if a <= 0.01:
                 continue
@@ -326,12 +381,48 @@ class ChannelPanel:
                               DIM + (BASE - DIM) * g, a))
                 items.append((self._sprite(self.channels[i]["joints"][k], J_FONT * s),
                               x0 + (PAD + JOINT_X) * s, cy, BASE - 18 + (BRIGHT - BASE + 18) * g, a))
+                for field, right in MOTOR_FIELDS.items():
+                    value = self.motor_info[mo["joint"]][field]
+                    sp = self._sprite(motor_text(field, value), INFO_FONT * s)
+                    x = self._right(sp, x0 + right * s)
+                    rgb = VOLT_RGB if field == "voltage" else temp_rgb(value)
+                    lum = 0.78 + 0.22 * g                                # brighter on hover
+                    items.append((sp, x, cy, tuple(c * lum for c in rgb), a))
+        return items + self._info_items(x0, H, s)
+
+    @staticmethod
+    def _right(sprite, right):
+        """x that puts a sprite's right edge at `right`."""
+        mask, dx, _ = sprite
+        return right - dx - mask.shape[1]
+
+    @staticmethod
+    def _centre(sprite, cx):
+        """x that centres a sprite on `cx`."""
+        mask, dx, _ = sprite
+        return cx - dx - mask.shape[1] / 2
+
+    def _info_items(self, x0, H, s):
+        """Status header: rows of label-over-value cells (see INFO_ROWS)."""
+        left, right = x0 + PAD * s, x0 + RIGHT_X * s
+        items = []
+        for row, cells in enumerate(INFO_ROWS):
+            cy = TOP_PAD * s + row * CELL_H * s
+            ly, vy = cy + 0.30 * CELL_H * s, cy + 0.68 * CELL_H * s
+            share = (right - left) / len(cells)
+            for col, label in enumerate(cells):
+                cx = left + share * (col + 0.5)          # centre of this cell
+                lab = self._sprite(label.upper(), LABEL_FONT * s)
+                val = self._sprite(str(self.info[label]), VALUE_FONT * s)
+                items += [(lab, self._centre(lab, cx), ly, LABEL_GREY, 1.0),
+                          (val, self._centre(val, cx), vy, VALUE_GREY, 1.0)]
         return items
 
     def _compose(self, W, H, s):
         """Premultiplied RGBA text layer over its bounding box; cached while static."""
-        items = self._items(W, H, s)
-        key = (W, H, s, tuple((id(sp), round(x), round(y), round(v), round(a * 64))
+        items = [(sp, x, y, tuple(np.round(np.asarray(v, np.float32) * (1 if np.ndim(v) else TINT))), a)
+                 for sp, x, y, v, a in self._items(W, H, s)]      # every colour -> RGB 0..255
+        key = (W, H, s, tuple((id(sp), round(x), round(y), v, round(a * 64))
                               for sp, x, y, v, a in items))
         if key == self._key:
             return self._layer
@@ -347,7 +438,7 @@ class ChannelPanel:
             b = min(max(p[2] + p[0].shape[0] for p in placed), H)
             if r > l and b > t:
                 A = np.zeros((b - t, r - l), np.float32)
-                P = np.zeros((b - t, r - l), np.float32)
+                P = np.zeros((b - t, r - l, 3), np.float32)
                 for mask, px, py, v, a in placed:
                     y0, x0 = max(py, t), max(px, l)
                     y1, x1 = min(py + mask.shape[0], b), min(px + mask.shape[1], r)
@@ -356,9 +447,9 @@ class ChannelPanel:
                     mk = mask[y0 - py:y1 - py, x0 - px:x1 - px] * a
                     sl = (slice(y0 - t, y1 - t), slice(x0 - l, x1 - l))
                     A[sl] = np.maximum(A[sl], mk)
-                    P[sl] = np.maximum(P[sl], mk * v)
+                    P[sl] = np.maximum(P[sl], mk[..., None] * np.asarray(v, np.float32))
                 rgba = np.empty((b - t, r - l, 4), np.uint8)    # premultiplied
-                rgba[..., :3] = np.round(P[..., None] * TINT)
+                rgba[..., :3] = np.round(P)
                 rgba[..., 3] = np.round(A * 255)
                 layer = (l, H - b, np.ascontiguousarray(rgba[::-1]))  # bottom-up, like OpenGL
         self._key, self._layer = key, layer
