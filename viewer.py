@@ -43,6 +43,22 @@ ICON_FILE = ROOT / "assets" / "icon.png"
 MODELS = {False: "T2_31dof.xml", True: "T2_31dof_parallel.xml"}
 
 AZIMUTH0, ELEVATION0 = 135.0, -12.0
+
+# Two robots share the view: the live one (will mirror the connected robot,
+# all interaction is on it) and, overlaid, a reference with every joint at
+# zero, drawn very transparent.
+GHOST_ALPHA = 0.06
+GHOST_RGB = (0.50, 0.76, 1.00)      # uniform light-blue tint of the reference
+# Pose of the live robot until it reads the real one (rad, by joint name; joints
+# without a direct actuator, e.g. the parallel ankles/waist, stay at zero).
+LIVE_PLACEHOLDER_POSE = {
+    "aa_head_yaw_joint": 0.35, "head_pitch_joint": 0.2,
+    "left_shoulder_pitch_joint": -0.5, "left_shoulder_roll_joint": -1.1, "left_elbow_pitch_joint": -0.9,
+    "right_shoulder_pitch_joint": 0.3, "right_shoulder_roll_joint": 1.0, "right_elbow_pitch_joint": -0.6,
+    "waist_yaw_joint": 0.25,
+    "left_hip_pitch_joint": -0.4, "left_knee_pitch_joint": 0.8,
+    "right_hip_pitch_joint": -0.15, "right_knee_pitch_joint": 0.3,
+}
 ROT_SPEED = 0.3      # degrees per pixel
 CAM_RATE = 22.0      # camera follow speed (1/s): higher = snappier
 INERTIA_DECAY = 3.5  # how fast a flicked rotation slows down (1/s)
@@ -64,10 +80,16 @@ class Button(str):
     """A header cell that is a button (a pill around its label) instead of a field."""
 
 
-# Header: rows of label-over-value cells, each centred in its share of the
-# column (a one-cell row spans the whole width). Every row, the LED one
-# included, takes CELL_H, so the rows keep one rhythm.
-INFO_ROWS = (("Firmware", "Motion"),
+class Led(str):
+    """The header cell showing the robot LED: its label and a colour swatch."""
+
+
+# Header: rows of cells, each centred in its share of the column (a one-cell
+# row spans the whole width). A cell is a field (label over value), a Button
+# or the Led. Every row takes CELL_H, so the rows keep one rhythm.
+INFO_ROWS = ((Button("EXPORT LOG"),),
+             (Led("LED:"),),
+             ("Firmware", "Motion"),
              ("Connection", "Battery"),
              ("Mode", "Errors"),
              ("Wi-Fi", "Uptime"),
@@ -85,9 +107,10 @@ ROW_MID = (LABEL_Y + VALUE_Y) / 2       # visual centre of a row: one-line rows 
 LED_FONT, LED_SWATCH_W, LED_GAP = 14, 84, 10
 LED_PLACEHOLDER_RGB = (255, 255, 255)
 SECTION_H = 40     # pinned band between header and list, holding the title button
-# The button that heads the joint list, centred on the column like the
-# one-cell rows. A button is a thin pill around its label.
-TITLE_BUTTONS = ("JOINT DIAGNOSTIC",)
+# Buttons heading the joint list, on the header's column axes. A button is a
+# thin pill around its label; ZERO GHOST shows/hides the zero-pose reference.
+TITLE_BUTTONS = ("JOINT DIAGNOSTIC", "ZERO GHOST")   # on the two column axes, like MIC/AUDIO
+GHOST_FADE_RATE = 10.0                            # show/hide fade of the reference (1/s)
 BTN_H, BTN_PAD_X = 24, 14
 LABEL_FONT, VALUE_FONT, INFO_FONT = 11, 17, 14
 LABEL_GREY, VALUE_GREY = 112, 205
@@ -200,6 +223,8 @@ class ChannelPanel:
         # button label -> action (placeholders until they do something)
         self.on_button = {b: (lambda b=b: print(f"{b.lower()}: not implemented yet", flush=True))
                           for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
+        self.ghost_visible = False      # zero-pose reference shown (toggled by ZERO GHOST)
+        self.on_button["ZERO GHOST"] = self._toggle_ghost
         # joint name -> {"temp": ..., "voltage": ...}, shown next to the joint name
         self.motor_info = {j: {f: None for f in MOTOR_FIELDS} for j in self.index}
         self._fonts, self._sprites = {}, {}
@@ -233,7 +258,7 @@ class ChannelPanel:
 
     def list_top(self, s):
         """Top edge (top-down px) of the scrolling list, under the header and its title."""
-        return (TOP_PAD + (1 + len(INFO_ROWS)) * CELL_H + HEAD_GAP + SECTION_H) * s
+        return (TOP_PAD + len(INFO_ROWS) * CELL_H + HEAD_GAP + SECTION_H) * s
 
     def _max_scroll(self, H, s):
         view = H - self.list_top(s)
@@ -430,16 +455,20 @@ class ChannelPanel:
     def _title_y(self, s):
         return self.list_top(s) - (SECTION_H - 12) * s
 
+    def _toggle_ghost(self):
+        self.ghost_visible = not self.ghost_visible
+
     def _button_boxes(self, s):
         """label -> (left, top, right, bottom) in panel px, top-down."""
-        centres = [(label, (PAD + RIGHT_X) / 2 * s, self._title_y(s))   # centred
-                   for label in TITLE_BUTTONS]
+        share = (RIGHT_X - PAD) / len(TITLE_BUTTONS)
+        centres = [(key, (PAD + share * (n + 0.5)) * s, self._title_y(s))
+                   for n, key in enumerate(TITLE_BUTTONS)]
         for row, cells in enumerate(INFO_ROWS):
             share = (RIGHT_X - PAD) / len(cells)
             for col, cell in enumerate(cells):
                 if isinstance(cell, Button):
                     centres.append((cell, (PAD + share * (col + 0.5)) * s,
-                                    (TOP_PAD + (1 + row + ROW_MID) * CELL_H) * s))
+                                    (TOP_PAD + (row + ROW_MID) * CELL_H) * s))
         boxes = {}
         for label, cx, cy in centres:
             w = self._sprite(label, LABEL_FONT * s)[0].shape[1] + 2 * BTN_PAD_X * s
@@ -477,10 +506,10 @@ class ChannelPanel:
         mask, dx, _ = sprite
         return cx - dx - mask.shape[1] / 2
 
-    def _led_items(self, cx, cy, s):
+    def _led_items(self, cx, cy, s, text="LED:"):
         """'LED:' and a colour swatch as tall as the capitals, centred together on cx."""
         size = LED_FONT * s
-        lab = self._sprite("LED:", size)
+        lab = self._sprite(text, size)
         top, bottom = self._font(size).getbbox("LED", anchor="lm")[1::2]   # capitals, around cy
         w, h = int(round(LED_SWATCH_W * s)), max(int(round(bottom - top)), 1)
         key = ("__swatch__", w, h)
@@ -497,13 +526,16 @@ class ChannelPanel:
     def _info_items(self, x0, H, s):
         """Status header: rows of label-over-value cells (see INFO_ROWS)."""
         left, right = x0 + PAD * s, x0 + RIGHT_X * s
-        items = self._led_items((left + right) / 2, (TOP_PAD + ROW_MID * CELL_H) * s, s)
+        items = []
         for row, cells in enumerate(INFO_ROWS):
-            cy = (TOP_PAD + (1 + row) * CELL_H) * s
+            cy = (TOP_PAD + row * CELL_H) * s
             ly, vy = cy + LABEL_Y * CELL_H * s, cy + VALUE_Y * CELL_H * s
             share = (right - left) / len(cells)
             for col, label in enumerate(cells):
                 if isinstance(label, Button):            # drawn by _button_items
+                    continue
+                if isinstance(label, Led):
+                    items += self._led_items(left + share * (col + 0.5), cy + ROW_MID * CELL_H * s, s, label)
                     continue
                 cx = left + share * (col + 0.5)          # centre of this cell
                 lab = self._sprite(label.upper(), LABEL_FONT * s)
@@ -591,6 +623,18 @@ class ChannelPanel:
         if self._tex is not None:
             GL.glDeleteTextures([self._tex])
             self._tex = None
+
+
+def posed(model: mujoco.MjModel, pose: dict) -> mujoco.MjData:
+    """Data holding `pose` (joint name -> target), settled (closes the linkages)."""
+    data = mujoco.MjData(model)
+    for a in range(model.nu):
+        name = model.joint(model.actuator_trnid[a, 0]).name
+        lo, hi = model.actuator_ctrlrange[a]
+        data.ctrl[a] = np.clip(pose.get(name, 0.0), lo, hi)
+    for _ in range(1000):
+        mujoco.mj_step(model, data)
+    return data
 
 
 def build_model(path: Path) -> mujoco.MjModel:
@@ -740,8 +784,11 @@ def set_app_identity(window, name: str, icon: Path) -> None:
 
 
 class Viewer:
-    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, title: str, channels: dict):
+    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, title: str, channels: dict,
+                 ghost: tuple | None = None):
         self.model, self.data = model, data
+        self.ghost = ghost          # (model, data) of the zero-pose reference, drawn only
+        self.ghost_fade = 1.0       # animated visibility of the reference, 0..1
 
         set_app_name(APP_NAME)
         if not glfw.init():
@@ -795,10 +842,15 @@ class Viewer:
         glfw.set_scroll_callback(self.window, self._on_scroll)
 
     def _robot_bbox(self) -> tuple[np.ndarray, np.ndarray]:
-        # Bounding box of the visual geoms (centres padded by their bounding radius).
-        vis = self.model.geom_group == 1
-        pts, r = self.data.geom_xpos[vis], self.model.geom_rbound[vis][:, None]
-        return (pts - r).min(0), (pts + r).max(0)
+        # Bounding box of the visual geoms (centres padded by their bounding
+        # radius), of the live robot and of the reference overlaid on it.
+        boxes = []
+        for m, d in [(self.model, self.data)] + ([self.ghost] if self.ghost else []):
+            vis = m.geom_group == 1
+            pts, r = d.geom_xpos[vis], m.geom_rbound[vis][:, None]
+            boxes += [pts - r, pts + r]
+        allp = np.vstack(boxes)
+        return allp.min(0), allp.max(0)
 
     def _body_joints(self) -> list:
         """For every body, the listed joint that moves it (walking up the tree)."""
@@ -926,6 +978,11 @@ class Viewer:
         self.cam.distance = self.base_distance * max(1.0, H / view_w)   # fovy is vertical
         mujoco.mjv_updateScene(m, d, self.opt, self.pert, self.cam,
                                mujoco.mjtCatBit.mjCAT_ALL, self.scene)
+        if self.ghost is not None and self.ghost_fade > 0.01:   # overlay the reference, see-through
+            n0 = self.scene.ngeom
+            mujoco.mjv_addGeoms(*self.ghost, self.opt, self.pert, mujoco.mjtCatBit.mjCAT_ALL, self.scene)
+            for i in range(n0, self.scene.ngeom):
+                self.scene.geoms[i].rgba[:] = (*GHOST_RGB, GHOST_ALPHA * self.ghost_fade)
         for c in self.scene.camera:
             half_w = 0.5 * (c.frustum_top - c.frustum_bottom) * W / H
             c.frustum_width = half_w
@@ -960,6 +1017,7 @@ class Viewer:
             self.panel.update(self._cursor_fb() if hovered else None, W, H, s, dt)
             self._update_cursor()
             self._animate_camera(dt)
+            self.ghost_fade = approach(self.ghost_fade, float(self.panel.ghost_visible), dt, GHOST_FADE_RATE)
             self._draw(W, H, s)
             glfw.swap_buffers(self.window)
             glfw.poll_events()
@@ -976,14 +1034,13 @@ def main() -> None:
     args = p.parse_args()
 
     path = ROBOT_DIR / MODELS[args.parallel]
-    model = build_model(path)
-    data = mujoco.MjData(model)
-    data.ctrl[:] = np.clip(0.0, model.actuator_ctrlrange[:, 0], model.actuator_ctrlrange[:, 1])
-    for _ in range(1000):  # settle the closed loops before showing anything
-        mujoco.mj_step(model, data)
+    model = build_model(path)                 # live robot (placeholder pose for now)
+    data = posed(model, LIVE_PLACEHOLDER_POSE)
+    ghost_model = build_model(path)           # reference: every joint at zero
+    ghost = (ghost_model, posed(ghost_model, {}))
 
     channels = yaml.safe_load(CHANNELS_FILE.read_text())["channels"]
-    Viewer(model, data, "vulcano", channels).run()
+    Viewer(model, data, "vulcano", channels, ghost).run()
 
 
 if __name__ == "__main__":
