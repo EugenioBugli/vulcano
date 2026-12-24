@@ -60,19 +60,35 @@ RIGHT_X = PANEL_W - 48
 # Robot status header pinned above the list. Values are placeholders until
 # they are read from the robot.
 INFO_PLACEHOLDER = "—"
+class Button(str):
+    """A header cell that is a button (a pill around its label) instead of a field."""
+
+
 # Header: rows of label-over-value cells, each centred in its share of the
-# column (a one-cell row spans the whole width).
-INFO_ROWS = (("Firmware",),
+# column (a one-cell row spans the whole width). Every row, the LED one
+# included, takes CELL_H, so the rows keep one rhythm.
+INFO_ROWS = (("Firmware", "Motion"),
              ("Connection", "Battery"),
              ("Mode", "Errors"),
              ("Wi-Fi", "Uptime"),
-             ("Resolution", "Waist camera"))
-INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
+             ("Resolution", "Waist camera"),
+             (Button("MIC CHECK"), Button("AUDIO CHECK")))
+INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Motion": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
                "Mode": INFO_PLACEHOLDER, "Errors": "#",
                "Wi-Fi": INFO_PLACEHOLDER, "Uptime": INFO_PLACEHOLDER,
                "Resolution": "# X #", "Waist camera": INFO_PLACEHOLDER}
 CELL_H, HEAD_GAP = 54, 34
-SECTION_TITLE, SECTION_H = "JOINTS", 40     # pinned title between header and list
+LABEL_Y, VALUE_Y = 0.30, 0.68           # label / value lines inside a row (fraction of CELL_H)
+ROW_MID = (LABEL_Y + VALUE_Y) / 2       # visual centre of a row: one-line rows sit here
+# LED row above the grid: "LED:" and a swatch as tall as the capitals, which
+# will mirror the robot's LED. White is the placeholder until it is connected.
+LED_FONT, LED_SWATCH_W, LED_GAP = 14, 84, 10
+LED_PLACEHOLDER_RGB = (255, 255, 255)
+SECTION_H = 40     # pinned band between header and list, holding the title button
+# The button that heads the joint list, centred on the column like the
+# one-cell rows. A button is a thin pill around its label.
+TITLE_BUTTONS = ("JOINT DIAGNOSTIC",)
+BTN_H, BTN_PAD_X = 24, 14
 LABEL_FONT, VALUE_FONT, INFO_FONT = 11, 17, 14
 LABEL_GREY, VALUE_GREY = 112, 205
 # Per-motor readings on each joint row, right-aligned at these x (from the panel's
@@ -180,6 +196,10 @@ class ChannelPanel:
         self._reveal = None            # (i, k) to scroll into view
         self.hl = {}                   # geom id -> [t, original matid, original rgba]
         self.info = dict(INFO_FIELDS)  # robot status, label -> text
+        self.led_rgb = LED_PLACEHOLDER_RGB  # colour of the robot LED (0-255)
+        # button label -> action (placeholders until they do something)
+        self.on_button = {b: (lambda b=b: print(f"{b.lower()}: not implemented yet", flush=True))
+                          for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
         # joint name -> {"temp": ..., "voltage": ...}, shown next to the joint name
         self.motor_info = {j: {f: None for f in MOTOR_FIELDS} for j in self.index}
         self._fonts, self._sprites = {}, {}
@@ -213,7 +233,7 @@ class ChannelPanel:
 
     def list_top(self, s):
         """Top edge (top-down px) of the scrolling list, under the header and its title."""
-        return (TOP_PAD + len(INFO_ROWS) * CELL_H + HEAD_GAP + SECTION_H) * s
+        return (TOP_PAD + (1 + len(INFO_ROWS)) * CELL_H + HEAD_GAP + SECTION_H) * s
 
     def _max_scroll(self, H, s):
         view = H - self.list_top(s)
@@ -223,7 +243,11 @@ class ChannelPanel:
     def hit(self, fx, fy, W, H, s):
         if fx < W - self.width(s):
             return None
-        if H - fy < self.list_top(s):               # status header: not clickable
+        if H - fy < self.list_top(s):               # header: only the buttons react
+            y, x = H - fy, fx - (W - self.width(s))
+            for label, (l, t, r, b) in self._button_boxes(s).items():
+                if l <= x < r and t <= y < b:
+                    return ("button", label)
             return ("panel",)
         y = (H - fy) - self.list_top(s) + self.scroll   # top-down, in list space
         for kind, payload, top, h, a in self._rows(s)[0]:
@@ -235,10 +259,12 @@ class ChannelPanel:
         return self.hit(fx, fy, W, H, s) is not None
 
     def clickable(self) -> bool:
-        return bool(self.hover) and self.hover[0] in ("channel", "joint")
+        return bool(self.hover) and self.hover[0] in ("channel", "joint", "button")
 
     def click(self, target):
-        if target and target[0] == "channel":
+        if target and target[0] == "button":
+            self.on_button[target[1]]()
+        elif target and target[0] == "channel":
             self.expanded ^= {target[1]}
             self.auto_open.discard(target[1])      # now it is the user's choice
         elif target and target[0] == "joint":
@@ -311,7 +337,7 @@ class ChannelPanel:
     def _lit_joints(self):
         """Joints whose links are highlighted: hovered (list or robot) and selected."""
         joints = [j for j in (self.robot_hover, self.selected) if j]
-        if not self.clickable():
+        if not self.clickable() or self.hover[0] == "button":
             return joints
         kind, payload = self.hover
         if kind == "channel":
@@ -397,11 +423,47 @@ class ChannelPanel:
                     rgb = VOLT_RGB if field == "voltage" else temp_rgb(value)
                     lum = 0.78 + 0.22 * g                                # brighter on hover
                     items.append((sp, x, cy, tuple(c * lum for c in rgb), a))
-        title = self._sprite(SECTION_TITLE, LABEL_FONT * s)
-        title_y = self.list_top(s) - (SECTION_H - 12) * s
-        title_x = self._centre(title, x0 + (PAD + RIGHT_X) / 2 * s)   # centred like Firmware
-        items.append((title, title_x, title_y, LABEL_GREY, 1.0))
+        items += self._button_items(x0, s)
         return items + self._info_items(x0, H, s)
+
+    # -- title buttons --------------------------------------------------------
+    def _title_y(self, s):
+        return self.list_top(s) - (SECTION_H - 12) * s
+
+    def _button_boxes(self, s):
+        """label -> (left, top, right, bottom) in panel px, top-down."""
+        centres = [(label, (PAD + RIGHT_X) / 2 * s, self._title_y(s))   # centred
+                   for label in TITLE_BUTTONS]
+        for row, cells in enumerate(INFO_ROWS):
+            share = (RIGHT_X - PAD) / len(cells)
+            for col, cell in enumerate(cells):
+                if isinstance(cell, Button):
+                    centres.append((cell, (PAD + share * (col + 0.5)) * s,
+                                    (TOP_PAD + (1 + row + ROW_MID) * CELL_H) * s))
+        boxes = {}
+        for label, cx, cy in centres:
+            w = self._sprite(label, LABEL_FONT * s)[0].shape[1] + 2 * BTN_PAD_X * s
+            h = BTN_H * s
+            boxes[label] = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+        return boxes
+
+    def _button_items(self, x0, s):
+        items = []
+        for label, (l, t, r, b) in self._button_boxes(s).items():
+            g = self.glow.get(("button", label), 0.0)
+            w, h = int(round(r - l)), int(round(b - t))
+            key = ("__pill__", w, h, s)
+            if key not in self._sprites:
+                img = Image.new("L", (w, h), 0)
+                ImageDraw.Draw(img).rounded_rectangle((0, 0, w - 1, h - 1), radius=h // 2, outline=255,
+                                                      width=max(1, int(round(s))))
+                self._sprites[key] = (np.asarray(img, np.float32) / 255.0, 0, -h / 2)
+            text = self._sprite(label, LABEL_FONT * s)
+            cy = (t + b) / 2
+            items.append((self._sprites[key], x0 + l, cy, LABEL_GREY + (BRIGHT - LABEL_GREY) * g, 0.6 + 0.4 * g))
+            items.append((text, self._centre(text, x0 + (l + r) / 2), cy,
+                          LABEL_GREY + (BRIGHT - LABEL_GREY) * g, 1.0))
+        return items
 
     @staticmethod
     def _right(sprite, right):
@@ -415,15 +477,34 @@ class ChannelPanel:
         mask, dx, _ = sprite
         return cx - dx - mask.shape[1] / 2
 
+    def _led_items(self, cx, cy, s):
+        """'LED:' and a colour swatch as tall as the capitals, centred together on cx."""
+        size = LED_FONT * s
+        lab = self._sprite("LED:", size)
+        top, bottom = self._font(size).getbbox("LED", anchor="lm")[1::2]   # capitals, around cy
+        w, h = int(round(LED_SWATCH_W * s)), max(int(round(bottom - top)), 1)
+        key = ("__swatch__", w, h)
+        if key not in self._sprites:
+            img = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(img).rounded_rectangle((0, 0, w - 1, h - 1), radius=max(h // 5, 1), fill=255)
+            self._sprites[key] = (np.asarray(img, np.float32) / 255.0, 0, top)
+        swatch = self._sprites[key]
+        lab_w = lab[0].shape[1]
+        x = cx - (lab_w + LED_GAP * s + w) / 2
+        return [(lab, x - lab[1], cy, LABEL_GREY, 1.0),
+                (swatch, x + lab_w + LED_GAP * s, cy, tuple(self.led_rgb), 1.0)]
+
     def _info_items(self, x0, H, s):
         """Status header: rows of label-over-value cells (see INFO_ROWS)."""
         left, right = x0 + PAD * s, x0 + RIGHT_X * s
-        items = []
+        items = self._led_items((left + right) / 2, (TOP_PAD + ROW_MID * CELL_H) * s, s)
         for row, cells in enumerate(INFO_ROWS):
-            cy = TOP_PAD * s + row * CELL_H * s
-            ly, vy = cy + 0.30 * CELL_H * s, cy + 0.68 * CELL_H * s
+            cy = (TOP_PAD + (1 + row) * CELL_H) * s
+            ly, vy = cy + LABEL_Y * CELL_H * s, cy + VALUE_Y * CELL_H * s
             share = (right - left) / len(cells)
             for col, label in enumerate(cells):
+                if isinstance(label, Button):            # drawn by _button_items
+                    continue
                 cx = left + share * (col + 0.5)          # centre of this cell
                 lab = self._sprite(label.upper(), LABEL_FONT * s)
                 val = self._sprite(str(self.info[label]), VALUE_FONT * s)
