@@ -21,8 +21,12 @@ deselect.
 """
 
 import argparse
+import ctypes
+import ctypes.util
 import os
+import shutil
 import signal
+import sys
 from pathlib import Path
 
 import glfw
@@ -35,6 +39,7 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent
 ROBOT_DIR = ROOT / "robot"
 CHANNELS_FILE = ROOT / "channels.yaml"
+ICON_FILE = ROOT / "assets" / "icon.png"
 MODELS = {False: "T2_31dof.xml", True: "T2_31dof_parallel.xml"}
 
 AZIMUTH0, ELEVATION0 = 135.0, -12.0
@@ -558,16 +563,113 @@ def build_model(path: Path) -> mujoco.MjModel:
     return spec.compile()
 
 
+APP_NAME = "vulcano"
+
+
+class _AppKit:
+    """Minimal Objective-C bridge (ctypes only) for the few macOS calls GLFW lacks."""
+
+    def __init__(self):
+        self.objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        ctypes.cdll.LoadLibrary(ctypes.util.find_library("AppKit"))
+        self.ls = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+        o = self.objc
+        o.objc_getClass.restype = o.sel_registerName.restype = ctypes.c_void_p
+        o.objc_getClass.argtypes = o.sel_registerName.argtypes = [ctypes.c_char_p]
+        self._send = ctypes.cast(o.objc_msgSend, ctypes.c_void_p).value
+
+    def send(self, obj, sel, *args, types=(), res=ctypes.c_void_p):
+        fn = ctypes.CFUNCTYPE(res, ctypes.c_void_p, ctypes.c_void_p, *types)(self._send)
+        return fn(obj, self.objc.sel_registerName(sel), *args)
+
+    def cls(self, name):
+        return self.objc.objc_getClass(name)
+
+    def string(self, text):
+        return self.send(self.cls(b"NSString"), b"stringWithUTF8String:", text.encode(),
+                         types=(ctypes.c_char_p,))
+
+
+def relaunch_as(name: str) -> None:
+    """On macOS the Dock labels a script by its interpreter's file name
+    ("python3.12"), whatever the app sets at run time. So, once at startup,
+    re-exec this script under a copy of the interpreter called `name`, kept
+    next to it in the environment (made on first run, refreshed if the
+    interpreter changes). Anywhere else, or if it fails, nothing happens."""
+    if sys.platform != "darwin" or os.environ.get("VULCANO_RELAUNCHED"):
+        return
+    exe = Path(sys.executable).resolve()
+    if exe.name == name:
+        return
+    target = exe.with_name(name)
+    try:
+        src = exe.stat()
+        if not target.exists() or target.stat().st_size != src.st_size or target.stat().st_mtime < src.st_mtime:
+            tmp = target.with_name(name + ".tmp")
+            shutil.copy2(exe, tmp)
+            os.replace(tmp, target)
+        os.environ["VULCANO_RELAUNCHED"] = "1"
+        os.execv(target, [str(target), str(Path(__file__).resolve()), *sys.argv[1:]])
+    except OSError as exc:
+        print(f"could not relaunch as {name}: {exc}", file=sys.stderr)
+
+
+def set_app_name(name: str) -> None:
+    """Name the app in the macOS menu bar (call before glfw.init)."""
+    if sys.platform != "darwin":
+        return
+    try:
+        k = _AppKit()
+        info = k.send(k.send(k.cls(b"NSBundle"), b"mainBundle"), b"infoDictionary")
+        if k.send(info, b"isKindOfClass:", k.cls(b"NSMutableDictionary"),
+                  types=(ctypes.c_void_p,), res=ctypes.c_bool):
+            k.send(info, b"setObject:forKey:", k.string(name), k.string("CFBundleName"),
+                   types=(ctypes.c_void_p, ctypes.c_void_p))
+    except Exception as exc:  # noqa: BLE001 - cosmetic only
+        print(f"app name not set: {exc}", file=sys.stderr)
+
+
+def set_app_identity(window, name: str, icon: Path) -> None:
+    """Dock name and icon on macOS, window/taskbar icon elsewhere (call after
+    the window exists). GLFW cannot do either on macOS, so there we ask AppKit
+    and LaunchServices directly. Best effort: a failure keeps the defaults."""
+    try:
+        if sys.platform != "darwin":
+            glfw.set_window_icon(window, 1, Image.open(icon).convert("RGBA"))
+            return
+        k = _AppKit()
+        image = k.send(k.send(k.cls(b"NSImage"), b"alloc"), b"initWithContentsOfFile:",
+                       k.string(str(icon)), types=(ctypes.c_void_p,))
+        if image:
+            app = k.send(k.cls(b"NSApplication"), b"sharedApplication")
+            k.send(app, b"setApplicationIconImage:", image, types=(ctypes.c_void_p,))
+        # Dock tooltip: the LaunchServices display name of this process
+        # (private API, the same one Chromium uses to rename its helpers).
+        ls = k.ls
+        ls._LSGetCurrentApplicationASN.restype = ctypes.c_void_p
+        ls._LSSetApplicationInformationItem.restype = ctypes.c_int32
+        ls._LSSetApplicationInformationItem.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                                        ctypes.c_void_p, ctypes.c_void_p]
+        key = ctypes.c_void_p.in_dll(ls, "_kLSDisplayNameKey").value
+        asn = ls._LSGetCurrentApplicationASN()
+        if asn and key:
+            ls._LSSetApplicationInformationItem(-2, asn, key, k.string(name), None)  # -2: default session
+    except Exception as exc:  # noqa: BLE001 - cosmetic only
+        print(f"app name/icon not set: {exc}", file=sys.stderr)
+
+
 class Viewer:
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, title: str, channels: dict):
         self.model, self.data = model, data
 
+        set_app_name(APP_NAME)
         if not glfw.init():
             raise RuntimeError("GLFW init failed")
         glfw.window_hint(glfw.SAMPLES, 8)
         self.window = glfw.create_window(1300, 1000, title, None, None)
         if not self.window:
             raise RuntimeError("could not open window")
+        set_app_identity(self.window, APP_NAME, ICON_FILE)
         glfw.make_context_current(self.window)
         glfw.swap_interval(1)
         self.hand = glfw.create_standard_cursor(glfw.HAND_CURSOR)
@@ -787,6 +889,7 @@ class Viewer:
 
 
 def main() -> None:
+    relaunch_as(APP_NAME)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--parallel", action="store_true", help="use T2_31dof_parallel.xml")
     args = p.parse_args()
