@@ -20,6 +20,7 @@
     <material name="Booster-T2_knee_plate" rgba="0.07 0.07 0.07 1" specular="0.35" shininess="0.3" />
     <material name="Booster-T2_joint" rgba="0.24 0.22 0.2 1" specular="0.3" shininess="0.4" />
     <material name="Booster-T2_logo" rgba="0.6 0.6 0.6 1" specular="0.2" shininess="0.5" />
+    <material name="SPQR_red" rgba="0.5098 0.1412 0.2 1" specular="0.2" shininess="0.5" />
     <material name="Booster-T2_white" rgba="1 1 1 1" />
     <material name="Booster-T2_transparent" rgba="0.5 0.5 0.5 1" />
     <mesh name="trunk" content_type="model/stl" file="trunk.STL" />
@@ -59,6 +60,7 @@
     <mesh name="right_ankle_pitch_link" content_type="model/stl" file="right_ankle_pitch_link.STL" />
     <mesh name="right_ankle_roll_link" content_type="model/stl" file="right_ankle_roll_link.STL" />
     <mesh name="logo" content_type="model/stl" file="logo.STL" />
+    <mesh name="lupa" content_type="model/stl" file="lupa.STL" />
     <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="512" />
     <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="1 1 1" rgb2="1 1 1" markrgb="0 0 0" width="300" height="300" />
     <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0" />
@@ -73,6 +75,7 @@
       <geom class="visual" mesh="trunk" material="Booster-T2_pearl" />
       <geom name="trunk_collision" class="collision" type="box" size="0.08 0.1 0.125" pos="0.06 0 0.09" />
       <geom class="visual" mesh="logo" material="Booster-T2_logo" />
+      <geom class="visual" mesh="lupa" material="SPQR_red" />
       <body name="head_yaw_link" pos="0.0537 0 0.2174">
         <inertial pos="-2.7e-05 -0.002413 0.075111" quat="0.999513 -0.0174248 0.00101744 -0.0258577" mass="0.57676" diaginertia="0.000682053 0.000663354 0.000329593" />
         <joint name="aa_head_yaw_joint" pos="0 0 0" axis="0 0 1" range="-1.09956 1.09956" actuatorfrcrange="-22 22" armature="0.007209" />
