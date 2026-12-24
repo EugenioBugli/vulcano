@@ -81,30 +81,29 @@ class Button(str):
 
 
 class Led(str):
-    """The header cell showing the robot LED: its label and a colour swatch."""
+    """The header cell showing the robot LED: its label over a colour swatch."""
 
 
-# Header: rows of cells, each centred in its share of the column (a one-cell
-# row spans the whole width). A cell is a field (label over value), a Button
-# or the Led. Every row takes CELL_H, so the rows keep one rhythm.
-INFO_ROWS = ((Button("EXPORT LOG"),),
-             (Led("LED:"),),
-             ("Firmware", "Motion"),
-             ("Connection", "Battery"),
-             ("Mode", "Errors"),
-             ("Wi-Fi", "Uptime"),
-             ("Resolution", "Waist camera"),
-             (Button("MIC CHECK"), Button("AUDIO CHECK")))
+# Header: one row per tuple, every row CELL_H tall; a row's cells share the
+# column width equally (three across for the grid, two like the buttons under
+# it, None leaves a cell empty). A cell is a field (label over value), a
+# Button, or the Led ("LED:" with its swatch beside it, on one line).
+# Grouped by topic: link & power, state, system, LED & camera, then actions.
+INFO_ROWS = (("Connection", "Wi-Fi", "Battery"),
+             ("Mode", "Motion", "Errors"),
+             ("Firmware", "Uptime", "Resolution"),
+             (Led("LED:"), Button("WAIST CAMERA")),
+             (Button("EXPORT LOG"), Button("MIC CHECK"), Button("AUDIO CHECK")))
 INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Motion": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
                "Mode": INFO_PLACEHOLDER, "Errors": "#",
                "Wi-Fi": INFO_PLACEHOLDER, "Uptime": INFO_PLACEHOLDER,
-               "Resolution": "# X #", "Waist camera": INFO_PLACEHOLDER}
-CELL_H, HEAD_GAP = 54, 34
+               "Resolution": "# X #"}
+CELL_H, HEAD_GAP = 54, 18
 LABEL_Y, VALUE_Y = 0.30, 0.68           # label / value lines inside a row (fraction of CELL_H)
 ROW_MID = (LABEL_Y + VALUE_Y) / 2       # visual centre of a row: one-line rows sit here
-# LED row above the grid: "LED:" and a swatch as tall as the capitals, which
-# will mirror the robot's LED. White is the placeholder until it is connected.
-LED_FONT, LED_SWATCH_W, LED_GAP = 14, 84, 10
+# LED cell: a swatch as tall as the value capitals, which will mirror the
+# robot's LED. White is the placeholder until it is connected.
+LED_FONT, LED_SWATCH_W, LED_GAP = 13, 64, 10
 LED_PLACEHOLDER_RGB = (255, 255, 255)
 SECTION_H = 40     # pinned band between header and list, holding the title button
 # Buttons heading the joint list, on the header's column axes. A button is a
@@ -506,22 +505,26 @@ class ChannelPanel:
         mask, dx, _ = sprite
         return cx - dx - mask.shape[1] / 2
 
-    def _led_items(self, cx, cy, s, text="LED:"):
-        """'LED:' and a colour swatch as tall as the capitals, centred together on cx."""
+    def _led_items(self, label, cx, cy, s):
+        """'LED:' and, beside it, a swatch as tall as its capitals; centred together on cx."""
+        lab = self._sprite(label, LED_FONT * s)
+        sw = self._swatch(s)
+        lab_w, gap = lab[0].shape[1], LED_GAP * s
+        x = cx - (lab_w + gap + sw[0].shape[1]) / 2
+        return [(lab, x - lab[1], cy, LABEL_GREY, 1.0),
+                (sw, x + lab_w + gap, cy, tuple(self.led_rgb), 1.0)]
+
+    def _swatch(self, s):
+        """LED swatch sprite, as tall as the LED label capitals (anchored on its middle line)."""
         size = LED_FONT * s
-        lab = self._sprite(text, size)
-        top, bottom = self._font(size).getbbox("LED", anchor="lm")[1::2]   # capitals, around cy
+        top, bottom = self._font(size).getbbox("LED", anchor="lm")[1::2]
         w, h = int(round(LED_SWATCH_W * s)), max(int(round(bottom - top)), 1)
         key = ("__swatch__", w, h)
         if key not in self._sprites:
             img = Image.new("L", (w, h), 0)
             ImageDraw.Draw(img).rounded_rectangle((0, 0, w - 1, h - 1), radius=max(h // 5, 1), fill=255)
             self._sprites[key] = (np.asarray(img, np.float32) / 255.0, 0, top)
-        swatch = self._sprites[key]
-        lab_w = lab[0].shape[1]
-        x = cx - (lab_w + LED_GAP * s + w) / 2
-        return [(lab, x - lab[1], cy, LABEL_GREY, 1.0),
-                (swatch, x + lab_w + LED_GAP * s, cy, tuple(self.led_rgb), 1.0)]
+        return self._sprites[key]
 
     def _info_items(self, x0, H, s):
         """Status header: rows of label-over-value cells (see INFO_ROWS)."""
@@ -532,12 +535,12 @@ class ChannelPanel:
             ly, vy = cy + LABEL_Y * CELL_H * s, cy + VALUE_Y * CELL_H * s
             share = (right - left) / len(cells)
             for col, label in enumerate(cells):
-                if isinstance(label, Button):            # drawn by _button_items
-                    continue
-                if isinstance(label, Led):
-                    items += self._led_items(left + share * (col + 0.5), cy + ROW_MID * CELL_H * s, s, label)
+                if label is None or isinstance(label, Button):   # empty / drawn by _button_items
                     continue
                 cx = left + share * (col + 0.5)          # centre of this cell
+                if isinstance(label, Led):               # one line, on the row's middle
+                    items += self._led_items(label, cx, cy + ROW_MID * CELL_H * s, s)
+                    continue
                 lab = self._sprite(label.upper(), LABEL_FONT * s)
                 val = self._sprite(str(self.info[label]), VALUE_FONT * s)
                 items += [(lab, self._centre(lab, cx), ly, LABEL_GREY, 1.0),
