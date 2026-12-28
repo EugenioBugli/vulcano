@@ -40,6 +40,7 @@ import yaml
 from OpenGL import GL
 from PIL import Image, ImageDraw, ImageFont
 
+from export_logs import LogExport
 from robot_link import RobotLink, error_text
 
 ROOT = Path(__file__).resolve().parent
@@ -893,6 +894,9 @@ class Viewer:
         self.panel = ChannelPanel(model, channels)
         self.kill_armed = float("-inf")    # time of the first click on KILL MOTION
         self.panel.on_button["MOTION"] = self._on_motion
+        self.log_export = LogExport()
+        if self.link:
+            self.panel.on_button["EXPORT LOG"] = self.log_export.start
         self.opt = mujoco.MjvOption()
         self.opt.sitegroup[:] = 0          # hide sites (imu, linkage anchors)
         self.opt.geomgroup[:] = 0
@@ -1153,6 +1157,7 @@ class Viewer:
             dt = min(now - t_prev, 0.1)
             t_prev = now
             self.panel.button_text["MOTION"] = self._motion_text()
+            self.panel.button_text["EXPORT LOG"] = self.log_export.label or "EXPORT LOG"
             if self.link:
                 self._mirror_robot()
             else:
@@ -1172,6 +1177,7 @@ class Viewer:
             self._draw(W, H, s)
             glfw.swap_buffers(self.window)
             glfw.poll_events()
+        self.log_export.close()
         self.panel.free()
         self.ctx.free()
         glfw.destroy_window(self.window)
