@@ -14,7 +14,9 @@ The camera always looks at the robot's centre and can only be rotated:
 On the right, floating over the background, the motor channels from
 channels.yaml; click a channel to unfold its joints with their motor ID.
 Above them, pinned to the top, the robot status, read from the robot when
-mirroring it (placeholders otherwise; the buttons do nothing yet).
+mirroring it (placeholders otherwise). KILL MOTION / BOOT MOTION stops or
+starts the motion container of the robot; killing asks for a second click,
+because the robot cannot stand without it. The other buttons do nothing yet.
 Hovering a channel or a joint highlights its links on the robot.
 
 Click a link on the robot (or a joint in the list) to select its joint:
@@ -83,19 +85,14 @@ class Button(str):
     """A header cell that is a button (a pill around its label) instead of a field."""
 
 
-class Led(str):
-    """The header cell showing the robot LED: its label over a colour swatch."""
-
-
 # Header: one row per tuple, every row CELL_H tall; a row's cells share the
 # column width equally (three across for the grid, two like the buttons under
 # it, None leaves a cell empty). A cell is a field (label over value), a
-# Button, or the Led ("LED:" with its swatch beside it, on one line).
-# Grouped by topic: link & power, state, system, LED & camera, then actions.
+# Button. Grouped by topic: link & power, state, system, then actions.
 INFO_ROWS = (("Connection", "Wi-Fi", "Battery"),
              ("Mode", "Motion", "Errors"),
              ("Firmware", "Uptime", "Resolution"),
-             (Led("LED:"), Button("WAIST CAMERA")),
+             (Button("MOTION"), Button("WAIST CAMERA")),
              (Button("EXPORT LOG"), Button("MIC CHECK"), Button("AUDIO CHECK")))
 INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Motion": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
                "Mode": INFO_PLACEHOLDER, "Errors": "#",
@@ -104,17 +101,13 @@ INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Motion": INFO_PLACEHOLDER, "Connec
 CELL_H, HEAD_GAP = 54, 18
 LABEL_Y, VALUE_Y = 0.30, 0.68           # label / value lines inside a row (fraction of CELL_H)
 ROW_MID = (LABEL_Y + VALUE_Y) / 2       # visual centre of a row: one-line rows sit here
-# LED cell: a swatch as tall as the value capitals, split into the sectors of
-# the robot's LED strip. White without a robot; hollow while the robot does not
-# publish its colours.
-LED_FONT, LED_SWATCH_W, LED_GAP = 13, 64, 10
-LED_PLACEHOLDER_RGB = (255, 255, 255)
 SECTION_H = 40     # pinned band between header and list, holding the title button
 # Buttons heading the joint list, on the header's column axes. A button is a
 # thin pill around its label; ZERO GHOST shows/hides the zero-pose reference.
 TITLE_BUTTONS = ("JOINT DIAGNOSTIC", "ZERO GHOST")   # on the two column axes, like MIC/AUDIO
 GHOST_FADE_RATE = 10.0                            # show/hide fade of the reference (1/s)
 BTN_H, BTN_PAD_X = 24, 14
+KILL_CONFIRM = (0.5, 4.0)    # the second click on KILL MOTION counts between these (s after the first)
 LABEL_FONT, VALUE_FONT, INFO_FONT = 11, 17, 14
 LABEL_GREY, VALUE_GREY = 112, 205
 # Per-motor readings on each joint row, right-aligned at these x (from the panel's
@@ -245,7 +238,7 @@ class ChannelPanel:
         self._reveal = None            # (i, k) to scroll into view
         self.hl = {}                   # geom id -> [t, original matid, original rgba]
         self.info = dict(INFO_FIELDS)  # robot status, label -> text
-        self.led = [LED_PLACEHOLDER_RGB]    # colour of every LED along the strip (0-255), or None
+        self.button_text = {}           # button label -> text shown instead of it
         # button label -> action (placeholders until they do something)
         self.on_button = {b: (lambda b=b: print(f"{b.lower()}: not implemented yet", flush=True))
                           for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
@@ -497,7 +490,7 @@ class ChannelPanel:
                                     (TOP_PAD + (row + ROW_MID) * CELL_H) * s))
         boxes = {}
         for label, cx, cy in centres:
-            w = self._sprite(label, LABEL_FONT * s)[0].shape[1] + 2 * BTN_PAD_X * s
+            w = self._sprite(self.button_text.get(label, label), LABEL_FONT * s)[0].shape[1] + 2 * BTN_PAD_X * s
             h = BTN_H * s
             boxes[label] = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
         return boxes
@@ -513,7 +506,7 @@ class ChannelPanel:
                 ImageDraw.Draw(img).rounded_rectangle((0, 0, w - 1, h - 1), radius=h // 2, outline=255,
                                                       width=max(1, int(round(s))))
                 self._sprites[key] = (np.asarray(img, np.float32) / 255.0, 0, -h / 2)
-            text = self._sprite(label, LABEL_FONT * s)
+            text = self._sprite(self.button_text.get(label, label), LABEL_FONT * s)
             cy = (t + b) / 2
             items.append((self._sprites[key], x0 + l, cy, LABEL_GREY + (BRIGHT - LABEL_GREY) * g, 0.6 + 0.4 * g))
             items.append((text, self._centre(text, x0 + (l + r) / 2), cy,
@@ -532,37 +525,6 @@ class ChannelPanel:
         mask, dx, _ = sprite
         return cx - dx - mask.shape[1] / 2
 
-    def _led_items(self, label, cx, cy, s):
-        """'LED:' and, beside it, a swatch as tall as its capitals; centred together on cx."""
-        lab = self._sprite(label, LED_FONT * s)
-        lab_w, gap, w = lab[0].shape[1], LED_GAP * s, int(round(LED_SWATCH_W * s))
-        x = cx - (lab_w + gap + w) / 2
-        items, x = [(lab, x - lab[1], cy, LABEL_GREY, 1.0)], x + lab_w + gap
-        if not self.led:
-            return items + [(self._swatch(s, 0, w, hollow=True), x, cy, LABEL_GREY, 1.0)]
-        # One item per run of equal colour; every pixel column shows the LED it falls on.
-        column = [tuple(self.led[c * len(self.led) // w]) for c in range(w)]
-        start = 0
-        for c in range(1, w + 1):
-            if c == w or column[c] != column[start]:
-                items.append((self._swatch(s, start, c), x, cy, column[start], 1.0))
-                start = c
-        return items
-
-    def _swatch(self, s, start, end, hollow=False):
-        """Columns start..end of the LED swatch, as tall as the LED label capitals
-        (anchored on its middle line)."""
-        size = LED_FONT * s
-        top, bottom = self._font(size).getbbox("LED", anchor="lm")[1::2]
-        w, h = int(round(LED_SWATCH_W * s)), max(int(round(bottom - top)), 1)
-        key = ("__swatch__", w, h, start, end, hollow)
-        if key not in self._sprites:
-            img = Image.new("L", (w, h), 0)
-            ImageDraw.Draw(img).rounded_rectangle((0, 0, w - 1, h - 1), radius=max(h // 5, 1),
-                                                  fill=0 if hollow else 255, outline=255)
-            self._sprites[key] = (np.asarray(img, np.float32)[:, start:end] / 255.0, start, top)
-        return self._sprites[key]
-
     def _info_items(self, x0, H, s):
         """Status header: rows of label-over-value cells (see INFO_ROWS)."""
         left, right = x0 + PAD * s, x0 + RIGHT_X * s
@@ -575,9 +537,6 @@ class ChannelPanel:
                 if label is None or isinstance(label, Button):   # empty / drawn by _button_items
                     continue
                 cx = left + share * (col + 0.5)          # centre of this cell
-                if isinstance(label, Led):               # one line, on the row's middle
-                    items += self._led_items(label, cx, cy + ROW_MID * CELL_H * s, s)
-                    continue
                 lab = self._sprite(label.upper(), LABEL_FONT * s)
                 val = self._sprite(str(self.info[label]), VALUE_FONT * s)
                 items += [(lab, self._centre(lab, cx), ly, LABEL_GREY, 1.0),
@@ -847,6 +806,8 @@ class Viewer:
         self.scene = mujoco.MjvScene(model, maxgeom=2000)
         self.ctx = mujoco.MjrContext(model, mujoco.mjtFontScale.mjFONTSCALE_100)
         self.panel = ChannelPanel(model, channels)
+        self.kill_armed = float("-inf")    # time of the first click on KILL MOTION
+        self.panel.on_button["MOTION"] = self._on_motion
         self.opt = mujoco.MjvOption()
         self.opt.sitegroup[:] = 0          # hide sites (imu, linkage anchors)
         self.opt.geomgroup[:] = 0
@@ -1037,14 +998,39 @@ class Viewer:
             glfw.set_cursor(self.window, self.hand if want else None)
             self._cursor_is_hand = want
 
+    def _motion_text(self):
+        """Label of the motion button: what a click does now, or what is going on."""
+        on = self.link.state.get("motion") if self.link else None
+        if self.link and self.link.motion_busy:
+            return self.link.motion_busy
+        if on is None:                         # not connected: unknown
+            return "MOTION " + INFO_PLACEHOLDER
+        if not on:
+            return "BOOT MOTION"
+        return "CONFIRM KILL?" if glfw.get_time() < self.kill_armed + KILL_CONFIRM[1] else "KILL MOTION"
+
+    def _on_motion(self):
+        """Boot at once; kill only with a second, separate click (not a double click)."""
+        on = self.link.state.get("motion") if self.link else None
+        if on is None or self.link.motion_busy:
+            print("motion: state unknown, not connected" if on is None else "motion: already busy", flush=True)
+        elif not on:
+            self.link.set_motion(True)
+        else:
+            since = glfw.get_time() - self.kill_armed
+            if since >= KILL_CONFIRM[1]:
+                self.kill_armed = glfw.get_time()
+            elif since >= KILL_CONFIRM[0]:
+                self.kill_armed = float("-inf")
+                self.link.set_motion(False)
+
     def _mirror_robot(self):
-        """Show the last state read from the real robot: pose (no physics), status, LED."""
+        """Show the last state read from the real robot: pose (no physics) and status."""
         link = self.link
         for name, q in link.pose.items():
             self.data.joint(name).qpos[0] = q
         mujoco.mj_forward(self.model, self.data)
         self.panel.info = robot_info(link)
-        self.panel.led = None        # the SDK does not give the LED colours
         temp = link.state.get("temp") or {}
         for joint, values in self.panel.motor_info.items():
             values["temp"] = temp.get(joint)
@@ -1059,6 +1045,7 @@ class Viewer:
             now = glfw.get_time()
             dt = min(now - t_prev, 0.1)
             t_prev = now
+            self.panel.button_text["MOTION"] = self._motion_text()
             if self.link:
                 self._mirror_robot()
             else:
