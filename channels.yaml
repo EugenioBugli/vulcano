@@ -35,8 +35,8 @@ channels:
   3:
     name: left_leg
     motors:
-      - {id: 1, joint: left_ankle_pitch_joint, index: 23}
-      - {id: 2, joint: left_ankle_roll_joint, index: 24}
+      - {id: 1, joint: left_ankle_roll_joint, index: 24}
+      - {id: 2, joint: left_ankle_pitch_joint, index: 23}
       - {id: 3, joint: left_knee_pitch_joint, index: 22}
       - {id: 4, joint: left_hip_yaw_joint, index: 21}
       - {id: 5, joint: left_hip_roll_joint, index: 20}
@@ -46,14 +46,14 @@ channels:
     name: waist
     motors:
       - {id: 1, joint: waist_yaw_joint, index: 18}
-      - {id: 2, joint: waist_pitch_joint, index: 16}
-      - {id: 3, joint: waist_roll_joint, index: 17}
+      - {id: 2, joint: waist_roll_joint, index: 17}
+      - {id: 3, joint: waist_pitch_joint, index: 16}
 
   5:
     name: right_leg
     motors:
-      - {id: 1, joint: right_ankle_pitch_joint, index: 29}
-      - {id: 2, joint: right_ankle_roll_joint, index: 30}
+      - {id: 1, joint: right_ankle_roll_joint, index: 30}
+      - {id: 2, joint: right_ankle_pitch_joint, index: 29}
       - {id: 3, joint: right_knee_pitch_joint, index: 28}
       - {id: 4, joint: right_hip_yaw_joint, index: 27}
       - {id: 5, joint: right_hip_roll_joint, index: 26}
