@@ -4,6 +4,7 @@ import json
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from linkage import Linkages
@@ -22,6 +23,7 @@ MOTION_S = 60.0      # give up waiting for motion to stop/start after this
 MOTOR_VALUES = ("angle", "velocity", "torque", "temp", "mos", "error")
 MOTOR_ERRORS = ("none", "over temperature", "over current", "under voltage", "encoder error", "unknown",
                 "brake voltage too high", "drive error")
+LOST_WINDOW_S = 60   # recent lost reads: those of the last minute
 BEAT_S = 1.0         # robot_reader.py exits when these heartbeats stop
 
 
@@ -38,6 +40,9 @@ class RobotLink:
         self.joints = joints             # SDK index -> joint name
         self.pose = {}                   # joint name -> rad, last known
         self.lost = set()                # joints whose angle in `pose` is an old one
+        self.lost_reads = {}             # joint name -> (reads missed since connected, in the last minute)
+        self._lost_history = deque(maxlen=LOST_WINDOW_S + 1)       # one {joint: count} per second
+        self._lost_time = 0.0
         self.state = {}                  # last line of robot_reader.py (fields listed there)
         self.linkages = Linkages()
         self._can_ok = True              # False keeps the reader off the CAN
@@ -62,6 +67,7 @@ class RobotLink:
                 [str(ROOT / "robot_ssh.sh"), REMOTE],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
             threading.Thread(target=self._feed, args=(self._proc,), daemon=True).start()
+            self._lost_history.clear()                   # a new reader counts from zero
             for line in self._proc.stdout:
                 self._on_line(line)
             code = self._proc.wait()
@@ -91,6 +97,7 @@ class RobotLink:
             return                       # not ours (e.g. an SDK log line)
         if state["errors"] is not None:              # joint name -> what is wrong
             state["errors"] = {self.joints[i]: error_text(code) for i, code in state["errors"]}
+        self._count_lost({self.joints[i]: n for i, n in state["lost_reads"]})
         if state.get("can"):                         # joint name -> MOTOR_VALUES, None for a lost motor
             state["can"] = {self.joints[i]: v and dict(zip(MOTOR_VALUES, v)) for i, v in enumerate(state["can"])}
         state["temp"] = state["temp"] and {self.joints[i]: t for i, t in enumerate(state["temp"])}
@@ -113,6 +120,14 @@ class RobotLink:
             self.lost = {self.joints[i] for i, v in enumerate(q) if v is None}
             self._rx = time.monotonic()
             self._status = source
+
+    def _count_lost(self, counts):
+        now = time.monotonic()
+        if not self._lost_history or now - self._lost_time >= 1.0:
+            self._lost_history.append(counts)
+            self._lost_time = now
+        before = self._lost_history[0]
+        self.lost_reads = {j: (n, n - before.get(j, 0)) for j, n in counts.items()}
 
     def set_motion(self, on: bool):
         """Boot or kill the motion container, in the background. Never retried."""

@@ -15,6 +15,9 @@ while unknown or no longer being received:
     motion   whether the motion process is running
     errors   [SDK index, error code] of the motors with an error, code null for
              a lost motor
+    lost_reads  [SDK index, count] of the motors that missed a read since the
+             reader started. While motion runs they come from the log of the
+             device gateway: the SDK does not flag single misses (2 ms)
     temp     motor temperatures in deg C, SDK order
     wifi     network name, "" when not connected
     uptime   seconds since the robot booted
@@ -47,6 +50,7 @@ import booster_robotics_sdk_python as br  # noqa: E402
 
 RATE = 50.0
 VERSION_FILE = "/opt/booster/version.txt"
+GATEWAY_LOGS = "/var/log/booster/[0-9]*/device_gateway/device_gateway.log"     # one per boot
 CONFIG_FILE = "/opt/booster/configs/robot_config.yaml"
 # Motor hubs: UDP boards with 8 CAN channels each. Numbers and formats from t2_joint_cal.
 HUBS, HUB_PORT = ("192.168.13.200", "192.168.13.201"), 0x6864
@@ -61,9 +65,14 @@ SYSTEM_S = 2.0                                         # period of the wifi/moti
 MAX_AGE = {"q": 0.5, "battery": 10.0, "mode": 3.0, "motion": 8.0, "errors": 2.0, "temp": 2.0,
            "wifi": 8.0, "uptime": 8.0, "can": 0.5}
 
+lost_reads = {}  # SDK index -> reads missed so far
 latest = {}      # field -> (value, arrival time)
 viewer_seen = time.monotonic()
 can_allowed, can_socket = False, None
+
+
+def count_lost(i):
+    lost_reads[i] = lost_reads.get(i, 0) + 1
 
 
 def watch_viewer():
@@ -201,6 +210,7 @@ def read_can():
                 can_socket.close()
                 can_socket = None
             seen.clear()
+            warm = False
             time.sleep(0.1)
             continue
         try:
@@ -212,10 +222,15 @@ def read_can():
                 reply = ask(can_socket, motor["can_channel"], motor["can_id"])
                 if reply:
                     seen[i] = (decode(reply, motor), time.monotonic())
+                elif warm:
+                    count_lost(i)
                 time.sleep(max(0.0, started + QUERY_GAP_S - time.monotonic()))
         except OSError as exc:
             print(f"CAN: {exc}", file=sys.stderr, flush=True)
             time.sleep(1.0)
+            continue
+        if not warm:                                 # the first scan may miss some: hubs not reached yet
+            warm = True
             continue
         now = time.monotonic()
         values = [seen[i][0] if i in seen and now - seen[i][1] < CAN_LOST_S else None for i in range(len(motors))]
@@ -223,6 +238,32 @@ def read_can():
             store("can", values)
             store("temp", [v and v[3] for v in values])
             store("errors", [[i, v and v[5]] for i, v in enumerate(values) if v is None or v[5]])
+
+
+def follow_log():
+    """Count the reads the gateway reports as failed: only lines written from now on."""
+    index = {m["motor_name"]: i for i, m in enumerate(motor_list())}
+    log, path, rest, first = None, None, "", True
+    while True:
+        try:
+            newest = max(glob.glob(GATEWAY_LOGS), key=os.path.getmtime, default=None)
+            if newest != path:
+                if log:
+                    log.close()
+                log, path, rest = open(newest, errors="replace"), newest, ""
+                if first:
+                    log.seek(0, os.SEEK_END)
+            first = False
+            *lines, rest = (rest + (log.read() if log else "")).split("\n")
+            for line in lines:
+                if "Read joint failed" in line:
+                    for name in line.rpartition("joints =")[2].replace(",", " ").split():
+                        if name in index:
+                            count_lost(index[name])
+        except OSError as exc:
+            print(f"gateway log: {exc}", file=sys.stderr, flush=True)
+            time.sleep(5.0)
+        time.sleep(1.0)
 
 
 def poll_system():
@@ -253,11 +294,13 @@ mode = br.B1RobotStatesSubscriber(
 mode.InitChannel()
 threading.Thread(target=poll_system, daemon=True).start()
 threading.Thread(target=read_can, daemon=True).start()
+threading.Thread(target=follow_log, daemon=True).start()
 threading.Thread(target=watch_viewer, daemon=True).start()
 version = installed_version()
 try:
     while time.monotonic() - viewer_seen < ORPHAN_S:
         print(json.dumps({"version": version, "can_off": not can_allowed and can_socket is None,
+                          "lost_reads": list(lost_reads.items()),
                           **{f: current(f) for f in MAX_AGE}}), flush=True)
         time.sleep(1.0 / RATE)
 except OSError:           # the viewer went away

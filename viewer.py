@@ -117,8 +117,11 @@ LABEL_GREY, VALUE_GREY = 112, 205
 # Per-motor readings on each joint row, right-aligned at these x (from the panel's
 # left edge). Values are numbers (°C, rad) or None while unknown.
 MOTOR_FIELDS = {"temp": RIGHT_X - 82, "angle": RIGHT_X}
-# What the selected motor answers over CAN, under its row: like the header, label over value.
-DETAIL_ROWS = (("Velocity", "MOS temp", "Error"),)
+# State of the selected motor, under its row: like the header, label over value. Lost
+# reads are counted since the robot is connected; recent ones also mark joint and channel.
+DETAIL_MOTION = (("Lost reads", "Last minute"),)
+DETAIL_CAN = (("Velocity", "MOS temp", "Error"),) + DETAIL_MOTION      # the first row is only known over CAN
+LOST_RGB = (244, 170, 72)
 ERROR_SHORT = {"none": "NONE", "over temperature": "OVER TEMP", "under voltage": "UNDER VOLT",
                "encoder error": "ENCODER", "brake voltage too high": "BRAKE VOLT", "drive error": "DRIVE"}
 ANGLE_RGB = (205, 208, 212)
@@ -220,16 +223,23 @@ def load_font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default(size=size)
 
 
-def motor_detail(motor: dict | None) -> dict:
-    """Texts of DETAIL_ROWS for one motor of `can` (robot_link.py); None is a lost motor."""
-    def show(key, digits, unit):
-        if motor is None or motor[key] is None:
-            return INFO_PLACEHOLDER
-        return f"{round(motor[key], digits) + 0.0:.{digits}f} {unit}"       # + 0.0: never "-0.0"
-
-    error = error_text(motor and motor["error"])
-    return {"Velocity": show("velocity", 1, "rad/s"), "MOS temp": show("mos", 0, "°C"),
-            "Error": ERROR_SHORT.get(error, error.upper())}
+def motor_details(link: RobotLink) -> dict:
+    """Joint name -> texts of DETAIL_CAN / DETAIL_MOTION; empty while nothing is received."""
+    if not link.status.startswith("LIVE"):
+        return {}
+    can, details = link.state.get("can") or {} if link.status == "LIVE CAN" else {}, {}
+    for joint in link.joints.values():
+        total, recent = link.lost_reads.get(joint, (0, 0))
+        details[joint] = {"Lost reads": total, "Last minute": recent}
+        if can:
+            motor = can.get(joint)                   # None: it does not answer
+            error = error_text(motor and motor["error"])
+            details[joint] |= {
+                # + 0.0: never "-0.0"
+                "Velocity": f"{round(motor['velocity'], 1) + 0.0:.1f} rad/s" if motor else INFO_PLACEHOLDER,
+                "MOS temp": f"{motor['mos']} °C" if motor else INFO_PLACEHOLDER,
+                "Error": ERROR_SHORT.get(error, error.upper())}
+    return details
 
 
 class ChannelPanel:
@@ -267,7 +277,9 @@ class ChannelPanel:
         self.on_button["ZERO GHOST"] = self._toggle_ghost
         # joint name -> {"temp": ..., "angle": ...}, shown next to the joint name
         self.motor_info = {j: {f: None for f in MOTOR_FIELDS} for j in self.index}
-        self.motor_detail = {}         # joint name -> texts of DETAIL_ROWS, while the motors are read
+        self.motor_detail = {}         # joint name -> texts of `detail_rows`, while connected
+        self.detail_rows = DETAIL_MOTION
+        self.lost_recent = {}          # joint name -> reads lost in the last minute, if any
         self.detail_open = {}          # joint name -> animated opening of its details, 0..1
         self._fonts, self._sprites = {}, {}
         self._key, self._layer = None, None
@@ -298,7 +310,7 @@ class ChannelPanel:
                     joint = ch["motors"][k]["joint"]
                     d = float(self._detailed(joint)) if final else self.detail_open.get(joint, 0.0)
                     if d > 0:
-                        h = len(DETAIL_ROWS) * CELL_H * s * d * p
+                        h = len(self.detail_rows) * CELL_H * s * d * p
                         rows.append(("detail", (i, k), y, h, a * d ** 2))
                         y += h
                 y += GROUP_GAP * s * p
@@ -377,7 +389,7 @@ class ChannelPanel:
             if kind == "joint" and payload == (i, k):
                 view, margin = H - self.list_top(s), 2 * CH_ROW_H * s
                 if self._detailed(self.channels[i]["motors"][k]["joint"]):
-                    h += len(DETAIL_ROWS) * CELL_H * s
+                    h += len(self.detail_rows) * CELL_H * s
                 if top - margin < self.scroll_t:
                     self.scroll_t = top - margin
                 elif top + h + margin > self.scroll_t + view:
@@ -508,19 +520,25 @@ class ChannelPanel:
                               DIM + (BASE - DIM) * on, a))
                 items.append((self._sprite(ch["name"], CH_FONT * s), x0 + (PAD + NAME_X) * s, cy,
                               BASE + (BRIGHT - BASE) * on, a))
+                lost = sum(self.lost_recent.get(mo["joint"], 0) for mo in ch["motors"])
+                if lost:
+                    sp = self._sprite(f"{lost} lost/min", INFO_FONT * s)
+                    items.append((sp, self._right(sp, x0 + RIGHT_X * s), cy, LOST_RGB, a))
             elif kind == "detail":
                 joint = self.channels[payload[0]]["motors"][payload[1]]["joint"]
                 texts = self.motor_detail.get(joint)
-                for n, cells in enumerate(DETAIL_ROWS if texts else ()):
-                    items += self._cells(cells, texts, x0, top0 + top + n * h / len(DETAIL_ROWS),
-                                         h / len(DETAIL_ROWS), INFO_FONT, a, s)
+                for n, cells in enumerate(self.detail_rows if texts else ()):
+                    items += self._cells(cells, texts, x0, top0 + top + n * h / len(self.detail_rows),
+                                         h / len(self.detail_rows), INFO_FONT, a, s)
             else:
                 i, k = payload
                 mo = self.channels[i]["motors"][k]
                 items.append((self._sprite(str(mo["id"]), J_FONT * s), x0 + (PAD + NAME_X) * s, cy,
                               DIM + (BASE - DIM) * g, a))
                 name = self._sprite(self.channels[i]["joints"][k], J_FONT * s)
-                items.append((name, x0 + (PAD + JOINT_X) * s, cy, BASE - 18 + (BRIGHT - BASE + 18) * g, a))
+                grey = BASE - 18 + (BRIGHT - BASE + 18) * g
+                items.append((name, x0 + (PAD + JOINT_X) * s, cy,
+                              LOST_RGB if mo["joint"] in self.lost_recent else grey, a))
                 zero = self.glow.get(("zero", payload), 0.0)
                 if zero > 0.01:
                     x = x0 + (PAD + JOINT_X + 8) * s + name[1] + name[0].shape[1]
@@ -1101,7 +1119,11 @@ class Viewer:
         temp = link.state.get("temp") or {}
         for joint, values in self.panel.motor_info.items():
             values["temp"] = temp.get(joint)
-        self.panel.motor_detail = {j: motor_detail(v) for j, v in (link.state.get("can") or {}).items()}
+        self.panel.motor_detail = motor_details(link)
+        if self.panel.motor_detail:                  # else keep the rows while the details close
+            texts = next(iter(self.panel.motor_detail.values()))
+            self.panel.detail_rows = DETAIL_CAN if "Error" in texts else DETAIL_MOTION
+        self.panel.lost_recent = {j: n for j, (_, n) in link.lost_reads.items() if n and self.panel.motor_detail}
 
     def _angles(self) -> dict:
         """Joint name -> angle shown (rad), only the live ones when mirroring the robot."""
