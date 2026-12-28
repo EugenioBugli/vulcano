@@ -6,6 +6,8 @@ import threading
 import time
 from pathlib import Path
 
+from linkage import Linkages
+
 ROOT = Path(__file__).resolve().parent
 STALE_S = 1.0        # angles older than this are not "live"
 RETRY_S = 2.0        # pause before reconnecting
@@ -14,8 +16,19 @@ RETRY_S = 2.0        # pause before reconnecting
 REMOTE = ("taskset -pc 10-13 $$ >/dev/null; renice -n 19 $$ >/dev/null; "
           "exec python3 -u -c 'import sys, json; exec(json.loads(sys.stdin.readline()))' vulcano_reader")
 MOTION = "source /opt/booster/env/activate && bdb container {} motion"
+CAN_OFF_S = 5.0      # the reader must leave the CAN within this before motion is booted
 MOTION_S = 60.0      # give up waiting for motion to stop/start after this
+# What the motors answer over CAN (`can` in robot_reader.py) and their error codes.
+MOTOR_VALUES = ("angle", "velocity", "torque", "temp", "mos", "error")
+MOTOR_ERRORS = ("none", "over temperature", "over current", "under voltage", "encoder error", "unknown",
+                "brake voltage too high", "drive error")
 BEAT_S = 1.0         # robot_reader.py exits when these heartbeats stop
+
+
+def error_text(code) -> str:
+    if code is None:
+        return "no reply"
+    return MOTOR_ERRORS[code] if code < len(MOTOR_ERRORS) else f"code {code}"
 
 
 class RobotLink:
@@ -25,6 +38,8 @@ class RobotLink:
         self.joints = joints             # SDK index -> joint name
         self.pose = {}                   # joint name -> rad, last known
         self.state = {}                  # last line of robot_reader.py (fields listed there)
+        self.linkages = Linkages()
+        self._can_ok = True              # False keeps the reader off the CAN
         self._status, self._rx = "CONNECTING", None
         self._proc, self._closed = None, False
         self.motion_busy = None          # "KILLING..." / "BOOTING..." while set_motion works
@@ -34,8 +49,9 @@ class RobotLink:
 
     @property
     def status(self) -> str:
-        """LIVE, NO DATA (connected, but no joint state), CONNECTING or OFFLINE."""
-        if self._status == "LIVE" and time.monotonic() - self._rx > STALE_S:
+        """LIVE (from motion), LIVE CAN (from the motors, motion stopped), NO DATA
+        (connected, but no joint angles), CONNECTING or OFFLINE."""
+        if self._status.startswith("LIVE") and time.monotonic() - self._rx > STALE_S:
             return "NO DATA"
         return self._status
 
@@ -59,7 +75,7 @@ class RobotLink:
         try:
             proc.stdin.write(json.dumps((ROOT / "robot_reader.py").read_text()) + "\n")
             while not self._closed and proc.poll() is None:
-                proc.stdin.write("\n")
+                proc.stdin.write("on\n" if self._can_ok else "off\n")
                 proc.stdin.flush()
                 self._wake.wait(BEAT_S)
             proc.stdin.close()
@@ -72,19 +88,29 @@ class RobotLink:
             q = state["q"]
         except (ValueError, TypeError, KeyError):
             return                       # not ours (e.g. an SDK log line)
-        state["errors"] = state["errors"] and [self.joints[i] for i in state["errors"]]
+        if state["errors"] is not None:              # joint name -> what is wrong
+            state["errors"] = {self.joints[i]: error_text(code) for i, code in state["errors"]}
+        if state.get("can"):                         # joint name -> MOTOR_VALUES, None for a lost motor
+            state["can"] = {self.joints[i]: v and dict(zip(MOTOR_VALUES, v)) for i, v in enumerate(state["can"])}
         state["temp"] = state["temp"] and {self.joints[i]: t for i, t in enumerate(state["temp"])}
         for field in ("version", "errors"):          # the panel only has room for a summary
             if state.get(field) != self.state.get(field) and state.get(field) is not None:
-                print(f"robot {field}: {state[field] or 'none'}", flush=True)
+                value = state[field]
+                if field == "errors":
+                    value = ", ".join(f"{j} ({what})" for j, what in value.items())
+                print(f"robot {field}: {value or 'none'}", flush=True)
         self.state = state
+        source = "LIVE"
+        if q is None and state.get("can"):
+            serial = self.linkages.to_serial({j: v and v["angle"] for j, v in state["can"].items()})
+            q, source = [serial[self.joints[i]] for i in range(len(serial))], "LIVE CAN"
         if q is None:
             self._status = "NO DATA"
         elif len(q) == len(self.joints):
             # A lost motor (null) keeps its last angle.
             self.pose = self.pose | {self.joints[i]: v for i, v in enumerate(q) if v is not None}
             self._rx = time.monotonic()
-            self._status = "LIVE"
+            self._status = source
 
     def set_motion(self, on: bool):
         """Boot or kill the motion container, in the background. Never retried."""
@@ -94,8 +120,11 @@ class RobotLink:
 
     def _set_motion(self, on):
         verb, end = "boot" if on else "kill", time.monotonic() + MOTION_S
-        print(f"motion: {verb} sent", flush=True)
         try:
+            if on and not self._leave_can():
+                print("motion: boot not sent, the reader did not leave the CAN", flush=True)
+                return
+            print(f"motion: {verb} sent", flush=True)
             done = subprocess.run([str(ROOT / "robot_ssh.sh"), MOTION.format(verb)], stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, timeout=MOTION_S, start_new_session=True)
             if done.returncode:
@@ -111,7 +140,17 @@ class RobotLink:
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"motion: {verb} failed: {exc}", flush=True)
         finally:
+            self._can_ok = True          # the reader still checks that motion is stopped
             self.motion_busy = None
+
+    def _leave_can(self) -> bool:
+        """Get the reader off the CAN; True once it says so."""
+        self._can_ok, end = False, time.monotonic() + CAN_OFF_S
+        while time.monotonic() < end and not self._closed:
+            if self.state.get("can_off"):
+                return True
+            time.sleep(0.05)
+        return False
 
     def close(self):
         """Let the reader clean up and exit on the robot, then drop the connection."""

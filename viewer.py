@@ -40,7 +40,7 @@ import yaml
 from OpenGL import GL
 from PIL import Image, ImageDraw, ImageFont
 
-from robot_link import RobotLink
+from robot_link import RobotLink, error_text
 
 ROOT = Path(__file__).resolve().parent
 ROBOT_DIR = ROOT / "robot"
@@ -113,6 +113,10 @@ LABEL_GREY, VALUE_GREY = 112, 205
 # Per-motor readings on each joint row, right-aligned at these x (from the panel's
 # left edge). Values are numbers (°C, V) or None while unknown.
 MOTOR_FIELDS = {"temp": RIGHT_X - 66, "voltage": RIGHT_X}
+# What the selected motor answers over CAN, under its row: like the header, label over value.
+DETAIL_ROWS = (("Motor angle", "Velocity", "Torque"), ("Motor temp", "MOS temp", "Error"))
+ERROR_SHORT = {"none": "NONE", "over temperature": "OVER TEMP", "under voltage": "UNDER VOLT",
+               "encoder error": "ENCODER", "brake voltage too high": "BRAKE VOLT", "drive error": "DRIVE"}
 VOLT_RGB = (236, 204, 96)                         # voltage: always yellow
 # Temperature colour: green up to TEMP_OK, yellow at TEMP_WARM, red from TEMP_HOT (°C).
 TEMP_OK, TEMP_WARM, TEMP_HOT = 40.0, 60.0, 80.0
@@ -212,6 +216,19 @@ def load_font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default(size=size)
 
 
+def motor_detail(motor: dict | None) -> dict:
+    """Texts of DETAIL_ROWS for one motor of `can` (robot_link.py); None is a lost motor."""
+    def show(key, digits, unit):
+        if motor is None or motor[key] is None:
+            return INFO_PLACEHOLDER
+        return f"{round(motor[key], digits) + 0.0:.{digits}f} {unit}"       # + 0.0: never "-0.0"
+
+    error = error_text(motor and motor["error"])
+    return {"Motor angle": show("angle", 3, "rad"), "Velocity": show("velocity", 1, "rad/s"),
+            "Torque": show("torque", 1, "Nm"), "Motor temp": show("temp", 0, "°C"),
+            "MOS temp": show("mos", 0, "°C"), "Error": ERROR_SHORT.get(error, error.upper())}
+
+
 class ChannelPanel:
     """Channel/joint list floating on the right; everything is animated."""
 
@@ -246,6 +263,8 @@ class ChannelPanel:
         self.on_button["ZERO GHOST"] = self._toggle_ghost
         # joint name -> {"temp": ..., "voltage": ...}, shown next to the joint name
         self.motor_info = {j: {f: None for f in MOTOR_FIELDS} for j in self.index}
+        self.motor_detail = {}         # joint name -> texts of DETAIL_ROWS, while the motors are read
+        self.detail_open = {}          # joint name -> animated opening of its details, 0..1
         self._fonts, self._sprites = {}, {}
         self._key, self._layer = None, None
         self._tex, self._dirty = None, True
@@ -272,8 +291,17 @@ class ChannelPanel:
                     a = float(np.clip((p - 0.35 * k / n) / 0.65, 0.0, 1.0)) ** 2
                     rows.append(("joint", (i, k), y, h, a))
                     y += h
+                    joint = ch["motors"][k]["joint"]
+                    d = float(self._detailed(joint)) if final else self.detail_open.get(joint, 0.0)
+                    if d > 0:
+                        h = len(DETAIL_ROWS) * CELL_H * s * d * p
+                        rows.append(("detail", (i, k), y, h, a * d ** 2))
+                        y += h
                 y += GROUP_GAP * s * p
         return rows, y
+
+    def _detailed(self, joint) -> bool:
+        return joint == self.selected and joint in self.motor_detail
 
     def list_top(self, s):
         """Top edge (top-down px) of the scrolling list, under the header and its title."""
@@ -338,12 +366,14 @@ class ChannelPanel:
             if i not in self.expanded:
                 self.auto_open.add(i)
             self.expanded.add(i)
-            self._reveal = (i, k)
+        self._reveal = (i, k)
 
     def _scroll_to(self, i, k, H, s):
         for kind, payload, top, h, _ in self._rows(s, final=True)[0]:
             if kind == "joint" and payload == (i, k):
                 view, margin = H - self.list_top(s), 2 * CH_ROW_H * s
+                if self._detailed(self.channels[i]["motors"][k]["joint"]):
+                    h += len(DETAIL_ROWS) * CELL_H * s
                 if top - margin < self.scroll_t:
                     self.scroll_t = top - margin
                 elif top + h + margin > self.scroll_t + view:
@@ -361,6 +391,13 @@ class ChannelPanel:
             self.open[i] = approach(self.open[i], float(i in self.expanded), dt)
             if abs(self.open[i] - (i in self.expanded)) < 1e-3:
                 self.open[i] = float(i in self.expanded)
+        for joint in set(self.detail_open) | {self.selected} - {None}:
+            to = float(self._detailed(joint))
+            self.detail_open[joint] = t = approach(self.detail_open.get(joint, 0.0), to, dt)
+            if abs(t - to) < 1e-3:
+                self.detail_open[joint] = to
+            if self.detail_open[joint] == 0.0:
+                del self.detail_open[joint]
         if self._reveal is not None:
             self._scroll_to(*self._reveal, H, s)
             self._reveal = None
@@ -453,6 +490,12 @@ class ChannelPanel:
                               DIM + (BASE - DIM) * on, a))
                 items.append((self._sprite(ch["name"], CH_FONT * s), x0 + (PAD + NAME_X) * s, cy,
                               BASE + (BRIGHT - BASE) * on, a))
+            elif kind == "detail":
+                joint = self.channels[payload[0]]["motors"][payload[1]]["joint"]
+                texts = self.motor_detail.get(joint)
+                for n, cells in enumerate(DETAIL_ROWS if texts else ()):
+                    items += self._cells(cells, texts, x0, top0 + top + n * h / len(DETAIL_ROWS),
+                                         h / len(DETAIL_ROWS), INFO_FONT, a, s)
             else:
                 i, k = payload
                 mo = self.channels[i]["motors"][k]
@@ -527,20 +570,22 @@ class ChannelPanel:
 
     def _info_items(self, x0, H, s):
         """Status header: rows of label-over-value cells (see INFO_ROWS)."""
-        left, right = x0 + PAD * s, x0 + RIGHT_X * s
         items = []
         for row, cells in enumerate(INFO_ROWS):
-            cy = (TOP_PAD + row * CELL_H) * s
-            ly, vy = cy + LABEL_Y * CELL_H * s, cy + VALUE_Y * CELL_H * s
-            share = (right - left) / len(cells)
-            for col, label in enumerate(cells):
-                if label is None or isinstance(label, Button):   # empty / drawn by _button_items
-                    continue
-                cx = left + share * (col + 0.5)          # centre of this cell
-                lab = self._sprite(label.upper(), LABEL_FONT * s)
-                val = self._sprite(str(self.info[label]), VALUE_FONT * s)
-                items += [(lab, self._centre(lab, cx), ly, LABEL_GREY, 1.0),
-                          (val, self._centre(val, cx), vy, VALUE_GREY, 1.0)]
+            items += self._cells(cells, self.info, x0, (TOP_PAD + row * CELL_H) * s, CELL_H * s, VALUE_FONT, 1.0, s)
+        return items
+
+    def _cells(self, cells, texts, x0, top, h, font, alpha, s):
+        """One row of label-over-value cells sharing the column width equally."""
+        items, share = [], (RIGHT_X - PAD) * s / len(cells)
+        for col, label in enumerate(cells):
+            if label is None or isinstance(label, Button):   # empty / drawn by _button_items
+                continue
+            cx = x0 + PAD * s + share * (col + 0.5)      # centre of this cell
+            lab = self._sprite(label.upper(), LABEL_FONT * s)
+            val = self._sprite(str(texts[label]), font * s)
+            items += [(lab, self._centre(lab, cx), top + LABEL_Y * h, LABEL_GREY, alpha),
+                      (val, self._centre(val, cx), top + VALUE_Y * h, VALUE_GREY, alpha)]
         return items
 
     def _compose(self, W, H, s):
@@ -1034,6 +1079,7 @@ class Viewer:
         temp = link.state.get("temp") or {}
         for joint, values in self.panel.motor_info.items():
             values["temp"] = temp.get(joint)
+        self.panel.motor_detail = {j: motor_detail(v) for j, v in (link.state.get("can") or {}).items()}
 
     def run(self):
         m, d = self.model, self.data
