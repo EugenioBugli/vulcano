@@ -13,8 +13,8 @@ The camera always looks at the robot's centre and can only be rotated:
 
 On the right, floating over the background, the motor channels from
 channels.yaml; click a channel to unfold its joints with their motor ID.
-Above them, pinned to the top, the robot status (placeholders for now,
-except Connection when mirroring the robot).
+Above them, pinned to the top, the robot status, read from the robot when
+mirroring it (placeholders otherwise; the buttons do nothing yet).
 Hovering a channel or a joint highlights its links on the robot.
 
 Click a link on the robot (or a joint in the list) to select its joint:
@@ -77,8 +77,7 @@ PAD, NAME_X, JOINT_X = 36, 30, 58
 CH_FONT, J_FONT = 18, 15
 # Everything in the column hangs off two edges: x = PAD (left) and RIGHT_X (right).
 RIGHT_X = PANEL_W - 48
-# Robot status header pinned above the list. Values are placeholders until
-# they are read from the robot.
+# Robot status header pinned above the list: placeholders for what is unknown.
 INFO_PLACEHOLDER = "—"
 class Button(str):
     """A header cell that is a button (a pill around its label) instead of a field."""
@@ -105,8 +104,9 @@ INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Motion": INFO_PLACEHOLDER, "Connec
 CELL_H, HEAD_GAP = 54, 18
 LABEL_Y, VALUE_Y = 0.30, 0.68           # label / value lines inside a row (fraction of CELL_H)
 ROW_MID = (LABEL_Y + VALUE_Y) / 2       # visual centre of a row: one-line rows sit here
-# LED cell: a swatch as tall as the value capitals, which will mirror the
-# robot's LED. White is the placeholder until it is connected.
+# LED cell: a swatch as tall as the value capitals, split into the sectors of
+# the robot's LED strip. White without a robot; hollow while the robot does not
+# publish its colours.
 LED_FONT, LED_SWATCH_W, LED_GAP = 13, 64, 10
 LED_PLACEHOLDER_RGB = (255, 255, 255)
 SECTION_H = 40     # pinned band between header and list, holding the title button
@@ -168,6 +168,29 @@ def motor_text(field, value):
     return f"{value:.0f} {unit}" if field == "temp" else f"{value:.1f} {unit}"
 
 
+def robot_info(link: RobotLink) -> dict:
+    """Header texts for the last state read from the robot; placeholders where unknown."""
+    state = {k: v for k, v in link.state.items() if v is not None}
+    info = dict(INFO_FIELDS, Connection=link.status)
+    if "battery" in state:
+        info["Battery"] = f"{state['battery']:.0f} %"
+    if "wifi" in state:
+        name = state["wifi"] or "OFF"
+        info["Wi-Fi"] = name if len(name) <= 11 else name[:10] + "…"
+    if "mode" in state:
+        info["Mode"] = state["mode"]
+    if "motion" in state:
+        info["Motion"] = "ON" if state["motion"] else "OFF"
+    if "errors" in state:
+        info["Errors"] = len(state["errors"])
+    if "version" in state:       # "1.7.0.0-release-01216-2026-08-14": the full one does not fit
+        info["Firmware"] = state["version"].split("-")[0]
+    if "uptime" in state:
+        h, m = divmod(state["uptime"] // 60, 60)
+        info["Uptime"] = f"{h // 24}d {h % 24}h" if h >= 24 else f"{h}h {m:02d}m"
+    return info
+
+
 def pretty(name: str) -> str:
     """left_arm -> Left Arm"""
     return name.replace("_", " ").title()
@@ -222,7 +245,7 @@ class ChannelPanel:
         self._reveal = None            # (i, k) to scroll into view
         self.hl = {}                   # geom id -> [t, original matid, original rgba]
         self.info = dict(INFO_FIELDS)  # robot status, label -> text
-        self.led_rgb = LED_PLACEHOLDER_RGB  # colour of the robot LED (0-255)
+        self.led = [LED_PLACEHOLDER_RGB]    # colour of every LED along the strip (0-255), or None
         # button label -> action (placeholders until they do something)
         self.on_button = {b: (lambda b=b: print(f"{b.lower()}: not implemented yet", flush=True))
                           for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
@@ -512,22 +535,32 @@ class ChannelPanel:
     def _led_items(self, label, cx, cy, s):
         """'LED:' and, beside it, a swatch as tall as its capitals; centred together on cx."""
         lab = self._sprite(label, LED_FONT * s)
-        sw = self._swatch(s)
-        lab_w, gap = lab[0].shape[1], LED_GAP * s
-        x = cx - (lab_w + gap + sw[0].shape[1]) / 2
-        return [(lab, x - lab[1], cy, LABEL_GREY, 1.0),
-                (sw, x + lab_w + gap, cy, tuple(self.led_rgb), 1.0)]
+        lab_w, gap, w = lab[0].shape[1], LED_GAP * s, int(round(LED_SWATCH_W * s))
+        x = cx - (lab_w + gap + w) / 2
+        items, x = [(lab, x - lab[1], cy, LABEL_GREY, 1.0)], x + lab_w + gap
+        if not self.led:
+            return items + [(self._swatch(s, 0, w, hollow=True), x, cy, LABEL_GREY, 1.0)]
+        # One item per run of equal colour; every pixel column shows the LED it falls on.
+        column = [tuple(self.led[c * len(self.led) // w]) for c in range(w)]
+        start = 0
+        for c in range(1, w + 1):
+            if c == w or column[c] != column[start]:
+                items.append((self._swatch(s, start, c), x, cy, column[start], 1.0))
+                start = c
+        return items
 
-    def _swatch(self, s):
-        """LED swatch sprite, as tall as the LED label capitals (anchored on its middle line)."""
+    def _swatch(self, s, start, end, hollow=False):
+        """Columns start..end of the LED swatch, as tall as the LED label capitals
+        (anchored on its middle line)."""
         size = LED_FONT * s
         top, bottom = self._font(size).getbbox("LED", anchor="lm")[1::2]
         w, h = int(round(LED_SWATCH_W * s)), max(int(round(bottom - top)), 1)
-        key = ("__swatch__", w, h)
+        key = ("__swatch__", w, h, start, end, hollow)
         if key not in self._sprites:
             img = Image.new("L", (w, h), 0)
-            ImageDraw.Draw(img).rounded_rectangle((0, 0, w - 1, h - 1), radius=max(h // 5, 1), fill=255)
-            self._sprites[key] = (np.asarray(img, np.float32) / 255.0, 0, top)
+            ImageDraw.Draw(img).rounded_rectangle((0, 0, w - 1, h - 1), radius=max(h // 5, 1),
+                                                  fill=0 if hollow else 255, outline=255)
+            self._sprites[key] = (np.asarray(img, np.float32)[:, start:end] / 255.0, start, top)
         return self._sprites[key]
 
     def _info_items(self, x0, H, s):
@@ -1005,11 +1038,16 @@ class Viewer:
             self._cursor_is_hand = want
 
     def _mirror_robot(self):
-        """Put the live robot in the last pose read from the real one (no physics)."""
-        for name, q in self.link.pose.items():
+        """Show the last state read from the real robot: pose (no physics), status, LED."""
+        link = self.link
+        for name, q in link.pose.items():
             self.data.joint(name).qpos[0] = q
         mujoco.mj_forward(self.model, self.data)
-        self.panel.info["Connection"] = self.link.status
+        self.panel.info = robot_info(link)
+        self.panel.led = None        # the SDK does not give the LED colours
+        temp = link.state.get("temp") or {}
+        for joint, values in self.panel.motor_info.items():
+            values["temp"] = temp.get(joint)
 
     def run(self):
         m, d = self.model, self.data
