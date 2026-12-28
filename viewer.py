@@ -1,6 +1,7 @@
 """Minimal MuJoCo viewer for the T2 robot.
 
-    pixi run view               # serial model
+    pixi run vulcano            # mirror the real robot (joints read over SSH)
+    pixi run view               # no robot, placeholder pose
     python viewer.py --parallel # parallel (waist/ankle linkage) model
 
 The robot floats in an empty space: no floor, fixed base, no gravity.
@@ -12,7 +13,8 @@ The camera always looks at the robot's centre and can only be rotated:
 
 On the right, floating over the background, the motor channels from
 channels.yaml; click a channel to unfold its joints with their motor ID.
-Above them, pinned to the top, the robot status (placeholders for now).
+Above them, pinned to the top, the robot status (placeholders for now,
+except Connection when mirroring the robot).
 Hovering a channel or a joint highlights its links on the robot.
 
 Click a link on the robot (or a joint in the list) to select its joint:
@@ -36,6 +38,8 @@ import yaml
 from OpenGL import GL
 from PIL import Image, ImageDraw, ImageFont
 
+from robot_link import RobotLink
+
 ROOT = Path(__file__).resolve().parent
 ROBOT_DIR = ROOT / "robot"
 CHANNELS_FILE = ROOT / "channels.yaml"
@@ -49,7 +53,7 @@ AZIMUTH0, ELEVATION0 = 135.0, -12.0
 # zero, drawn very transparent.
 GHOST_ALPHA = 0.06
 GHOST_RGB = (0.50, 0.76, 1.00)      # uniform light-blue tint of the reference
-# Pose of the live robot until it reads the real one (rad, by joint name; joints
+# Pose of the live robot when not connected to the real one (rad, by joint name; joints
 # without a direct actuator, e.g. the parallel ankles/waist, stay at zero).
 LIVE_PLACEHOLDER_POSE = {
     "aa_head_yaw_joint": 0.35, "head_pitch_joint": 0.2,
@@ -788,8 +792,9 @@ def set_app_identity(window, name: str, icon: Path) -> None:
 
 class Viewer:
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, title: str, channels: dict,
-                 ghost: tuple | None = None):
+                 ghost: tuple | None = None, link: RobotLink | None = None):
         self.model, self.data = model, data
+        self.link = link            # real robot to mirror, or None
         self.ghost = ghost          # (model, data) of the zero-pose reference, drawn only
         self.ghost_fade = 1.0       # animated visibility of the reference, 0..1
 
@@ -999,6 +1004,13 @@ class Viewer:
             glfw.set_cursor(self.window, self.hand if want else None)
             self._cursor_is_hand = want
 
+    def _mirror_robot(self):
+        """Put the live robot in the last pose read from the real one (no physics)."""
+        for name, q in self.link.pose.items():
+            self.data.joint(name).qpos[0] = q
+        mujoco.mj_forward(self.model, self.data)
+        self.panel.info["Connection"] = self.link.status
+
     def run(self):
         m, d = self.model, self.data
         self._stopping = False
@@ -1009,10 +1021,13 @@ class Viewer:
             now = glfw.get_time()
             dt = min(now - t_prev, 0.1)
             t_prev = now
-            # Keep the physics ticking in real time so the pose stays settled.
-            t0 = d.time
-            while d.time - t0 < 1.0 / 60.0:
-                mujoco.mj_step(m, d)
+            if self.link:
+                self._mirror_robot()
+            else:
+                # Keep the physics ticking in real time so the pose stays settled.
+                t0 = d.time
+                while d.time - t0 < 1.0 / 60.0:
+                    mujoco.mj_step(m, d)
 
             W, H, s = self._frame()
             hovered = glfw.get_window_attrib(self.window, glfw.HOVERED) and not self.dragging
@@ -1034,16 +1049,25 @@ def main() -> None:
     relaunch_as(APP_NAME)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--parallel", action="store_true", help="use T2_31dof_parallel.xml")
+    p.add_argument("--robot", action="store_true", help="mirror the real robot (serial model only)")
     args = p.parse_args()
+    if args.robot and args.parallel:
+        p.error("--robot works with the serial model only")
 
     path = ROBOT_DIR / MODELS[args.parallel]
-    model = build_model(path)                 # live robot (placeholder pose for now)
-    data = posed(model, LIVE_PLACEHOLDER_POSE)
+    model = build_model(path)                 # live robot (at zero until the real pose arrives)
+    data = posed(model, {} if args.robot else LIVE_PLACEHOLDER_POSE)
     ghost_model = build_model(path)           # reference: every joint at zero
     ghost = (ghost_model, posed(ghost_model, {}))
 
     channels = yaml.safe_load(CHANNELS_FILE.read_text())["channels"]
-    Viewer(model, data, "vulcano", channels, ghost).run()
+    link = RobotLink({mo["index"]: mo["joint"] for ch in channels.values() for mo in ch["motors"]}) \
+        if args.robot else None
+    try:
+        Viewer(model, data, "vulcano", channels, ghost, link).run()
+    finally:
+        if link:
+            link.close()
 
 
 if __name__ == "__main__":

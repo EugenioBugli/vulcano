@@ -14,3 +14,4 @@ pyopengl = ">=4.0.0,<5"
 
 [tasks]
 view = "python viewer.py"
+vulcano = "python viewer.py --robot"
