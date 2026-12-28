@@ -5,6 +5,7 @@ while unknown or no longer being received:
 
     q        joint angles in rad, SDK order (`index` in channels.yaml),
              null for a motor the robot reports as lost; only while motion runs
+    imu      [roll, pitch] of the trunk in rad; only while motion runs
     can      what each motor answers, SDK order, only while motion is stopped:
              [angle rad, velocity rad/s, torque Nm, motor deg C, MOS deg C,
              error code], null for a motor that does not answer. For ankles and
@@ -86,7 +87,7 @@ CAMERA_MIN = 1e6                                       # bytes/s, it streams abo
 ORPHAN_S = 5.0                                         # s without the viewer, then exit
 SYSTEM_S = 2.0                                         # period of the wifi/motion/uptime checks
 # Seconds without news after which a value is dropped.
-MAX_AGE = {"q": 0.5, "battery": 10.0, "mode": 3.0, "motion": 8.0, "errors": 2.0, "temp": 2.0,
+MAX_AGE = {"q": 0.5, "imu": 0.5, "battery": 10.0, "mode": 3.0, "motion": 8.0, "errors": 2.0, "temp": 2.0,
            "wifi": 8.0, "uptime": 8.0, "cameras": 8.0, "audio": 8.0, "mic": 0.5, "can": 0.5}
 
 lost_reads = {}  # SDK index -> reads missed so far
@@ -463,6 +464,7 @@ def on_state(msg):
     # Temperature is only filled in here, one entry per physical motor, same order.
     store("temp", [int(m.temperature) for m in msg.motor_state_parallel])
     store("errors", [[i, None] for i, m in enumerate(msg.motor_state_parallel) if m.lost])
+    store("imu", [round(float(v), 5) for v in msg.imu_state.rpy[:2]])
 
 
 def open_camera(name):

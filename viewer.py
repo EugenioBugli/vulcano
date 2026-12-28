@@ -16,7 +16,9 @@ channels.yaml; click a channel to unfold its joints with their motor ID.
 Above them, pinned to the top, the robot status, read from the robot when
 mirroring it (placeholders otherwise). KILL MOTION / BOOT MOTION stops or
 starts the motion container of the robot; killing asks for a second click,
-because the robot cannot stand without it. The other buttons do nothing yet.
+because the robot cannot stand without it. FLOOR CHECK, with the robot standing,
+tells from its feet whether the zeros of the legs are right (floor_check.py).
+JOINT DIAGNOSTIC does nothing yet.
 Hovering a channel or a joint highlights its links on the robot.
 
 Click a link on the robot (or a joint in the list) to select its joint:
@@ -42,6 +44,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from camera_view import CameraView
 from export_logs import LogExport
+from floor_check import JOINTS as FLOOR_JOINTS, FloorCheck
 from robot_link import RobotLink, error_text
 
 ROOT = Path(__file__).resolve().parent
@@ -96,7 +99,8 @@ INFO_ROWS = (("Connection", "Wi-Fi", "Battery"),
              ("Firmware", "Uptime", "Resolution"),
              (Button("MOTION"), Button("EXPORT LOG")),
              (Button("HEAD CAMERA"), Button("WAIST CAMERA")),
-             (Button("MIC CHECK"), Button("AUDIO CHECK")))
+             (Button("MIC CHECK"), Button("AUDIO CHECK")),
+             (Button("FLOOR CHECK"),))
 INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Motion": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
                "Mode": INFO_PLACEHOLDER, "Errors": "#",
                "Wi-Fi": INFO_PLACEHOLDER, "Uptime": INFO_PLACEHOLDER,
@@ -109,10 +113,13 @@ SECTION_H = 40     # pinned band between header and list, holding the title butt
 # Buttons heading the joint list, on the header's column axes. A button is a
 # thin pill around its label; ZERO GHOST shows/hides the zero-pose reference.
 TITLE_BUTTONS = ("JOINT DIAGNOSTIC", "ZERO GHOST")   # on the two column axes, like the others
-# With the ghost on, a joint this close to its ghost turns green, on the robot and in the list.
-ZERO_TOL = np.radians(1.0)
-ZERO_RGBA, ZERO_LIT_RGBA = np.array([0.24, 0.74, 0.38, 1.0]), np.array([0.50, 0.95, 0.60, 1.0])  # lit: hovered/selected
-ZERO_RGB = (112, 226, 142)                        # the check mark next to the name
+# With the ghost on, joints are coloured by how far they read from zero, on the robot and in
+# the list: green, yellow, red, with the limits of t2_joint_cal. It is the zero stored in the
+# motor: the real error only shows with the joint held at its mechanical zero.
+ZERO_LIMITS = (0.01, 0.05)                        # rad: green up to the first, yellow up to the second
+ZERO_RGBA = np.array([[0.24, 0.74, 0.38, 1.0], [0.88, 0.74, 0.24, 1.0], [0.80, 0.30, 0.27, 1.0]])
+ZERO_LIT_RGBA = np.array([[0.50, 0.95, 0.60, 1.0], [1.00, 0.90, 0.50, 1.0], [1.00, 0.52, 0.48, 1.0]])   # lit
+ZERO_RGB = ((112, 226, 142), (240, 212, 96), (238, 96, 86))       # the angle in the list
 GHOST_FADE_RATE = 10.0                            # show/hide fade of the reference (1/s)
 BTN_H, BTN_PAD_X = 24, 14
 KILL_CONFIRM = (0.5, 4.0)    # the second click on KILL MOTION counts between these (s after the first)
@@ -271,13 +278,15 @@ class ChannelPanel:
         self.robot_hover = None        # joint under the cursor on the robot
         self.selected = None           # selected joint name
         self._reveal = None            # (i, k) to scroll into view
-        self.at_zero = set()           # joints that match the zero ghost, while it is shown
+        self.floor_band = {}           # foot joint -> the same, during the floor check: it wins
+        self.zero_band = {}            # joint name -> 0 green, 1 yellow, 2 red, while the ghost is shown
         self.hl = {}                   # geom id -> [t, original matid, original rgba, highlight rgba]
         self.info = dict(INFO_FIELDS)  # robot status, label -> text
         self.button_text = {}           # button label -> text shown instead of it
         self.button_on = set()          # labels of the buttons that stay lit
         self.button_bad = set()         # labels of the buttons in red
         self.button_good = set()        # labels of the buttons in green
+        self.button_warn = set()        # labels of the buttons in yellow
         # button label -> action (placeholders until they do something)
         self.on_button = {b: (lambda b=b: print(f"{b.lower()}: not implemented yet", flush=True))
                           for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
@@ -431,7 +440,7 @@ class ChannelPanel:
             self.scroll = self.scroll_t
         lit = {self.hover[:2]} if self.clickable() else set()
         lit |= {("joint", self.index[j]) for j in (self.robot_hover, self.selected) if j}
-        lit |= {("zero", self.index[j]) for j in self.at_zero}
+        lit |= {("zero", self.index[j]) for j, band in self.zero_band.items() if band == 0}
         lit |= {("button", b) for b in self.button_on}
         for key in set(self.glow) | lit:
             t = approach(self.glow.get(key, 0.0), float(key in lit), dt, 18.0)
@@ -453,13 +462,15 @@ class ChannelPanel:
         return joints + [self.channels[i]["motors"][k]["joint"]]
 
     def _update_highlight(self, dt):
-        """Fade the links of the lit joints to the accent colour, of those at zero to green, and back."""
+        """Fade the links of the lit joints to the accent colour, or to that of their check, and back."""
         m, target = self.model, {}                    # geom id -> colour
         lit = set(self._lit_joints())
-        for name in lit | self.at_zero:
+        bands = self.zero_band | self.floor_band
+        for name in lit | set(bands):
             jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
             if jid >= 0:
-                rgba = HIGHLIGHT_RGBA if name not in self.at_zero else ZERO_LIT_RGBA if name in lit else ZERO_RGBA
+                band = bands.get(name)
+                rgba = HIGHLIGHT_RGBA if band is None else (ZERO_LIT_RGBA if name in lit else ZERO_RGBA)[band]
                 body = m.jnt_bodyid[jid]
                 target.update((int(g), rgba) for g in np.flatnonzero((m.geom_bodyid == body) & (m.geom_group == 1)))
         for g in set(target) - set(self.hl):
@@ -551,12 +562,13 @@ class ChannelPanel:
                 zero = self.glow.get(("zero", payload), 0.0)
                 if zero > 0.01:
                     x = x0 + (PAD + JOINT_X + 8) * s + name[1] + name[0].shape[1]
-                    items.append((self._check(s), x, cy, ZERO_RGB, a * zero))
+                    items.append((self._check(s), x, cy, ZERO_RGB[0], a * zero))
                 for field, right in MOTOR_FIELDS.items():
                     value = self.motor_info[mo["joint"]][field]
                     sp = self._sprite(motor_text(field, value), INFO_FONT * s)
                     x = self._right(sp, x0 + right * s)
-                    rgb = ANGLE_RGB if field == "angle" else temp_rgb(value)
+                    band = self.zero_band.get(mo["joint"])
+                    rgb = temp_rgb(value) if field == "temp" else ANGLE_RGB if band is None else ZERO_RGB[band]
                     lum = 0.78 + 0.22 * g                                # brighter on hover
                     items.append((sp, x, cy, tuple(c * lum for c in rgb), a))
         items += self._button_items(x0, s)
@@ -601,8 +613,10 @@ class ChannelPanel:
             text = self._sprite(self.button_text.get(label, label), LABEL_FONT * s)
             cy = (t + b) / 2
             colour = LABEL_GREY + (BRIGHT - LABEL_GREY) * g
-            if label in self.button_bad or label in self.button_good:
-                colour = tuple(c * (0.8 + 0.2 * g) for c in (BAD_RGB if label in self.button_bad else ZERO_RGB))
+            rgb = BAD_RGB if label in self.button_bad else ZERO_RGB[1] if label in self.button_warn else \
+                ZERO_RGB[0] if label in self.button_good else None
+            if rgb:
+                colour = tuple(c * (0.8 + 0.2 * g) for c in rgb)
             items.append((self._sprites[key], x0 + l, cy, colour, 0.6 + 0.4 * g))
             items.append((text, self._centre(text, x0 + (l + r) / 2), cy, colour, 1.0))
         return items
@@ -911,7 +925,9 @@ class Viewer:
                 self.panel.on_button[f"{name.upper()} CAMERA"] = lambda n=name: self._toggle_camera(n)
             self.panel.on_button["MIC CHECK"] = lambda: self.link.show_mic(not self.link.mic)
             self.panel.on_button["AUDIO CHECK"] = self.link.check_speaker
+            self.panel.on_button["FLOOR CHECK"] = lambda: self.floor.toggle()
         self.camera_view = CameraView(load_font)
+        self.floor = FloorCheck(model, load_font)
         self.opt = mujoco.MjvOption()
         self.opt.sitegroup[:] = 0          # hide sites (imu, linkage anchors)
         self.opt.geomgroup[:] = 0
@@ -1091,11 +1107,13 @@ class Viewer:
             mujoco.mjv_addGeoms(*self.ghost, self.opt, self.pert, mujoco.mjtCatBit.mjCAT_ALL, self.scene)
             for i in range(n0, self.scene.ngeom):
                 self.scene.geoms[i].rgba[:] = (*GHOST_RGB, GHOST_ALPHA * self.ghost_fade)
+        self.floor.add_floor(self.scene, d)
         for c in self.scene.camera:
             half_w = 0.5 * (c.frustum_top - c.frustum_bottom) * W / H
             c.frustum_width = half_w
             c.frustum_center = half_w * (1.0 - (view_w + left) / W)
         mujoco.mjr_render(rect(0, 0, W, H), self.scene, self.ctx)
+        self.floor.draw(self.scene.camera[0], d, W, H, left + 12 * s, view_w - 12 * s, s, ZERO_RGB)
         self.camera_view.draw(self.link.images if self.link else {}, view_w, W, H, s)
         self.panel.draw(W, H, s)
 
@@ -1131,12 +1149,40 @@ class Viewer:
                 self.kill_armed = float("-inf")
                 self.link.set_motion(False)
 
-    def _mirror_robot(self):
+    def _floor_fault(self):
+        """Why the feet on screen can not be trusted, None if they can."""
+        link = self.link
+        if not link.status.startswith("LIVE"):
+            return "no robot"
+        if link.state.get("motion") is False:
+            return "motion is off"               # it is motion that publishes the IMU
+        return "joint lost" if link.lost & FLOOR_JOINTS else None
+
+    def _show_floor(self, dt):
+        """FLOOR CHECK: button and colour of the feet."""
+        floor, label = self.floor, "FLOOR CHECK"
+        floor.update(self.data, self.link.state.get("imu"), self._floor_fault(), dt)
+        self.panel.floor_band = {f"{side}_ankle_roll_joint": foot["band"] for side, foot in floor.feet.items()}
+        self.panel.button_text[label] = label
+        if floor.on:
+            self.panel.button_on.add(label)
+            if floor.fault:
+                self.panel.button_text[label] = f"FLOOR: {floor.fault.upper()}"
+                self.panel.button_bad.add(label)
+            else:
+                (self.panel.button_good, self.panel.button_warn, self.panel.button_bad)[floor.band].add(label)
+
+    def _mirror_robot(self, dt):
         """Show the last state read from the real robot: pose (no physics) and status."""
         link = self.link
         for name, q in link.pose.items():
             self.data.joint(name).qpos[0] = q
+        lean = self.floor.tilt(link.state.get("imu"), dt)
+        self.model.body("trunk").quat[:] = lean
         mujoco.mj_forward(self.model, self.data)
+        if self.ghost is not None and (self.ghost[0].body("trunk").quat != lean).any():      # leans with it
+            self.ghost[0].body("trunk").quat[:] = lean
+            mujoco.mj_kinematics(*self.ghost)
         self.panel.info = robot_info(link)
         temp = link.state.get("temp") or {}
         for joint, values in self.panel.motor_info.items():
@@ -1194,13 +1240,13 @@ class Viewer:
         return {j: float(self.data.joint(j).qpos[0]) for j in self.panel.index}
 
     def _show_angles(self):
-        """Angles in the list; the joints within ZERO_TOL of the ghost, while it is shown, are at zero."""
+        """Angles in the list and, while the ghost is shown, how far from it they are."""
         angles = self._angles()
         for joint, values in self.panel.motor_info.items():
             values["angle"] = angles.get(joint)
         shown = self.ghost is not None and self.panel.ghost_visible
-        self.panel.at_zero = {j for j, q in angles.items()
-                              if abs(q - self.ghost[1].joint(j).qpos[0]) <= ZERO_TOL} if shown else set()
+        self.panel.zero_band = {j: int(np.searchsorted(ZERO_LIMITS, abs(q - self.ghost[1].joint(j).qpos[0])))
+                                for j, q in angles.items()} if shown else {}
 
     def run(self):
         m, d = self.model, self.data
@@ -1215,7 +1261,7 @@ class Viewer:
             self.panel.button_text["MOTION"] = self._motion_text()
             self.panel.button_text["EXPORT LOG"] = self.log_export.label or "EXPORT LOG"
             if self.link:
-                self._mirror_robot()
+                self._mirror_robot(dt)
             else:
                 # Keep the physics ticking in real time so the pose stays settled.
                 t0 = d.time
@@ -1227,8 +1273,9 @@ class Viewer:
             self.panel.button_on = {f"{name.upper()} CAMERA" for name in cameras}
             faults = {name: self._camera_fault(name) for name in ("head", "waist")} if self.link else {}
             self.panel.button_bad = {f"{name.upper()} CAMERA" for name, fault in faults.items() if fault}
-            self.panel.button_good = set()
+            self.panel.button_good, self.panel.button_warn = set(), set()
             if self.link:
+                self._show_floor(dt)
                 self._show_audio()
                 faults["mic"] = self._mic_fault()
                 if self.link.mic:
@@ -1250,6 +1297,7 @@ class Viewer:
         self.log_export.close()
         self.panel.free()
         self.camera_view.free()
+        self.floor.free()
         self.ctx.free()
         glfw.destroy_window(self.window)
         glfw.terminate()
