@@ -37,6 +37,7 @@ class RobotLink:
     def __init__(self, joints: dict):
         self.joints = joints             # SDK index -> joint name
         self.pose = {}                   # joint name -> rad, last known
+        self.lost = set()                # joints whose angle in `pose` is an old one
         self.state = {}                  # last line of robot_reader.py (fields listed there)
         self.linkages = Linkages()
         self._can_ok = True              # False keeps the reader off the CAN
@@ -109,6 +110,7 @@ class RobotLink:
         elif len(q) == len(self.joints):
             # A lost motor (null) keeps its last angle.
             self.pose = self.pose | {self.joints[i]: v for i, v in enumerate(q) if v is not None}
+            self.lost = {self.joints[i] for i, v in enumerate(q) if v is None}
             self._rx = time.monotonic()
             self._status = source
 

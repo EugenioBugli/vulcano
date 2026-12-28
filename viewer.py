@@ -105,19 +105,23 @@ SECTION_H = 40     # pinned band between header and list, holding the title butt
 # Buttons heading the joint list, on the header's column axes. A button is a
 # thin pill around its label; ZERO GHOST shows/hides the zero-pose reference.
 TITLE_BUTTONS = ("JOINT DIAGNOSTIC", "ZERO GHOST")   # on the two column axes, like MIC/AUDIO
+# With the ghost on, a joint this close to its ghost turns green, on the robot and in the list.
+ZERO_TOL = np.radians(1.0)
+ZERO_RGBA, ZERO_LIT_RGBA = np.array([0.24, 0.74, 0.38, 1.0]), np.array([0.50, 0.95, 0.60, 1.0])  # lit: hovered/selected
+ZERO_RGB = (112, 226, 142)                        # the check mark next to the name
 GHOST_FADE_RATE = 10.0                            # show/hide fade of the reference (1/s)
 BTN_H, BTN_PAD_X = 24, 14
 KILL_CONFIRM = (0.5, 4.0)    # the second click on KILL MOTION counts between these (s after the first)
 LABEL_FONT, VALUE_FONT, INFO_FONT = 11, 17, 14
 LABEL_GREY, VALUE_GREY = 112, 205
 # Per-motor readings on each joint row, right-aligned at these x (from the panel's
-# left edge). Values are numbers (°C, V) or None while unknown.
-MOTOR_FIELDS = {"temp": RIGHT_X - 66, "voltage": RIGHT_X}
+# left edge). Values are numbers (°C, rad) or None while unknown.
+MOTOR_FIELDS = {"temp": RIGHT_X - 82, "angle": RIGHT_X}
 # What the selected motor answers over CAN, under its row: like the header, label over value.
-DETAIL_ROWS = (("Motor angle", "Velocity", "Torque"), ("Motor temp", "MOS temp", "Error"))
+DETAIL_ROWS = (("Velocity", "MOS temp", "Error"),)
 ERROR_SHORT = {"none": "NONE", "over temperature": "OVER TEMP", "under voltage": "UNDER VOLT",
                "encoder error": "ENCODER", "brake voltage too high": "BRAKE VOLT", "drive error": "DRIVE"}
-VOLT_RGB = (236, 204, 96)                         # voltage: always yellow
+ANGLE_RGB = (205, 208, 212)
 # Temperature colour: green up to TEMP_OK, yellow at TEMP_WARM, red from TEMP_HOT (°C).
 TEMP_OK, TEMP_WARM, TEMP_HOT = 40.0, 60.0, 80.0
 TEMP_RGB = ((112, 206, 132), (236, 204, 96), (238, 96, 86))
@@ -159,10 +163,10 @@ def temp_rgb(t):
 
 
 def motor_text(field, value):
-    unit = "°C" if field == "temp" else "V"
+    unit = "°C" if field == "temp" else "rad"
     if value is None:
         return f"# {unit}"
-    return f"{value:.0f} {unit}" if field == "temp" else f"{value:.1f} {unit}"
+    return f"{value:.0f} {unit}" if field == "temp" else f"{round(value, 3) + 0.0:.3f} {unit}"
 
 
 def robot_info(link: RobotLink) -> dict:
@@ -224,9 +228,8 @@ def motor_detail(motor: dict | None) -> dict:
         return f"{round(motor[key], digits) + 0.0:.{digits}f} {unit}"       # + 0.0: never "-0.0"
 
     error = error_text(motor and motor["error"])
-    return {"Motor angle": show("angle", 3, "rad"), "Velocity": show("velocity", 1, "rad/s"),
-            "Torque": show("torque", 1, "Nm"), "Motor temp": show("temp", 0, "°C"),
-            "MOS temp": show("mos", 0, "°C"), "Error": ERROR_SHORT.get(error, error.upper())}
+    return {"Velocity": show("velocity", 1, "rad/s"), "MOS temp": show("mos", 0, "°C"),
+            "Error": ERROR_SHORT.get(error, error.upper())}
 
 
 class ChannelPanel:
@@ -253,7 +256,8 @@ class ChannelPanel:
         self.robot_hover = None        # joint under the cursor on the robot
         self.selected = None           # selected joint name
         self._reveal = None            # (i, k) to scroll into view
-        self.hl = {}                   # geom id -> [t, original matid, original rgba]
+        self.at_zero = set()           # joints that match the zero ghost, while it is shown
+        self.hl = {}                   # geom id -> [t, original matid, original rgba, highlight rgba]
         self.info = dict(INFO_FIELDS)  # robot status, label -> text
         self.button_text = {}           # button label -> text shown instead of it
         # button label -> action (placeholders until they do something)
@@ -261,7 +265,7 @@ class ChannelPanel:
                           for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
         self.ghost_visible = False      # zero-pose reference shown (toggled by ZERO GHOST)
         self.on_button["ZERO GHOST"] = self._toggle_ghost
-        # joint name -> {"temp": ..., "voltage": ...}, shown next to the joint name
+        # joint name -> {"temp": ..., "angle": ...}, shown next to the joint name
         self.motor_info = {j: {f: None for f in MOTOR_FIELDS} for j in self.index}
         self.motor_detail = {}         # joint name -> texts of DETAIL_ROWS, while the motors are read
         self.detail_open = {}          # joint name -> animated opening of its details, 0..1
@@ -407,6 +411,7 @@ class ChannelPanel:
             self.scroll = self.scroll_t
         lit = {self.hover[:2]} if self.clickable() else set()
         lit |= {("joint", self.index[j]) for j in (self.robot_hover, self.selected) if j}
+        lit |= {("zero", self.index[j]) for j in self.at_zero}
         for key in set(self.glow) | lit:
             t = approach(self.glow.get(key, 0.0), float(key in lit), dt, 18.0)
             if t < 0.01 and key not in lit:
@@ -427,29 +432,31 @@ class ChannelPanel:
         return joints + [self.channels[i]["motors"][k]["joint"]]
 
     def _update_highlight(self, dt):
-        """Fade the links of the hovered joint(s) to the accent colour and back."""
-        m = self.model
-        target = set()
-        for name in self._lit_joints():
+        """Fade the links of the lit joints to the accent colour, of those at zero to green, and back."""
+        m, target = self.model, {}                    # geom id -> colour
+        lit = set(self._lit_joints())
+        for name in lit | self.at_zero:
             jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
             if jid >= 0:
+                rgba = HIGHLIGHT_RGBA if name not in self.at_zero else ZERO_LIT_RGBA if name in lit else ZERO_RGBA
                 body = m.jnt_bodyid[jid]
-                target |= set(np.flatnonzero((m.geom_bodyid == body) & (m.geom_group == 1)).tolist())
-        for g in target - set(self.hl):
+                target.update((int(g), rgba) for g in np.flatnonzero((m.geom_bodyid == body) & (m.geom_group == 1)))
+        for g in set(target) - set(self.hl):
             mat = m.geom_matid[g]
             rgba = m.mat_rgba[mat].copy() if mat >= 0 else m.geom_rgba[g].copy()
-            self.hl[g] = [0.0, mat, rgba]
+            self.hl[g] = [0.0, mat, rgba, target[g]]
         for g in list(self.hl):
             entry = self.hl[g]
             entry[0] = approach(entry[0], float(g in target), dt)
-            t, mat, rgba = entry
+            entry[3] = approach(entry[3], target.get(g, entry[3]), dt)
+            t, mat, rgba, colour = entry
             if t < 0.01 and g not in target:
                 m.geom_matid[g] = mat
-                m.geom_rgba[g] = rgba if mat < 0 else m.geom_rgba[g]
+                m.geom_rgba[g] = rgba
                 del self.hl[g]
                 continue
             m.geom_matid[g] = -1
-            m.geom_rgba[g] = rgba + (HIGHLIGHT_RGBA - rgba) * t
+            m.geom_rgba[g] = rgba + (colour - rgba) * t
 
     # -- drawing ------------------------------------------------------------
     def _font(self, size):
@@ -467,6 +474,17 @@ class ChannelPanel:
             img = Image.new("L", (r - l + 2, b - t + 2), 0)
             ImageDraw.Draw(img).text((1 - l, 1 - t), text, font=font, fill=255, anchor="lm")
             self._sprites[key] = (np.asarray(img, np.float32) / 255.0, l - 1, t - 1)
+        return self._sprites[key]
+
+    def _check(self, s):
+        """Check mark, drawn because not every font has one; cached like the strings."""
+        key = ("__check__", s)
+        if key not in self._sprites:
+            n, k = max(int(round(11 * s)), 8), 4                  # size, oversampling
+            img = Image.new("L", (n * k, n * k), 0)
+            ImageDraw.Draw(img).line([(x * n * k, y * n * k) for x, y in ((0.10, 0.55), (0.38, 0.82), (0.90, 0.20))],
+                                     fill=255, width=int(0.17 * n * k), joint="curve")
+            self._sprites[key] = (np.asarray(img.resize((n, n), Image.LANCZOS), np.float32) / 255.0, 0, -n / 2)
         return self._sprites[key]
 
     def _items(self, W, H, s):
@@ -501,13 +519,17 @@ class ChannelPanel:
                 mo = self.channels[i]["motors"][k]
                 items.append((self._sprite(str(mo["id"]), J_FONT * s), x0 + (PAD + NAME_X) * s, cy,
                               DIM + (BASE - DIM) * g, a))
-                items.append((self._sprite(self.channels[i]["joints"][k], J_FONT * s),
-                              x0 + (PAD + JOINT_X) * s, cy, BASE - 18 + (BRIGHT - BASE + 18) * g, a))
+                name = self._sprite(self.channels[i]["joints"][k], J_FONT * s)
+                items.append((name, x0 + (PAD + JOINT_X) * s, cy, BASE - 18 + (BRIGHT - BASE + 18) * g, a))
+                zero = self.glow.get(("zero", payload), 0.0)
+                if zero > 0.01:
+                    x = x0 + (PAD + JOINT_X + 8) * s + name[1] + name[0].shape[1]
+                    items.append((self._check(s), x, cy, ZERO_RGB, a * zero))
                 for field, right in MOTOR_FIELDS.items():
                     value = self.motor_info[mo["joint"]][field]
                     sp = self._sprite(motor_text(field, value), INFO_FONT * s)
                     x = self._right(sp, x0 + right * s)
-                    rgb = VOLT_RGB if field == "voltage" else temp_rgb(value)
+                    rgb = ANGLE_RGB if field == "angle" else temp_rgb(value)
                     lum = 0.78 + 0.22 * g                                # brighter on hover
                     items.append((sp, x, cy, tuple(c * lum for c in rgb), a))
         items += self._button_items(x0, s)
@@ -1081,6 +1103,23 @@ class Viewer:
             values["temp"] = temp.get(joint)
         self.panel.motor_detail = {j: motor_detail(v) for j, v in (link.state.get("can") or {}).items()}
 
+    def _angles(self) -> dict:
+        """Joint name -> angle shown (rad), only the live ones when mirroring the robot."""
+        if self.link:
+            if not self.link.status.startswith("LIVE"):
+                return {}
+            return {j: q for j, q in self.link.pose.items() if j not in self.link.lost}
+        return {j: float(self.data.joint(j).qpos[0]) for j in self.panel.index}
+
+    def _show_angles(self):
+        """Angles in the list; the joints within ZERO_TOL of the ghost, while it is shown, are at zero."""
+        angles = self._angles()
+        for joint, values in self.panel.motor_info.items():
+            values["angle"] = angles.get(joint)
+        shown = self.ghost is not None and self.panel.ghost_visible
+        self.panel.at_zero = {j for j, q in angles.items()
+                              if abs(q - self.ghost[1].joint(j).qpos[0]) <= ZERO_TOL} if shown else set()
+
     def run(self):
         m, d = self.model, self.data
         self._stopping = False
@@ -1100,6 +1139,7 @@ class Viewer:
                 while d.time - t0 < 1.0 / 60.0:
                     mujoco.mj_step(m, d)
 
+            self._show_angles()
             W, H, s = self._frame()
             hovered = glfw.get_window_attrib(self.window, glfw.HOVERED) and not self.dragging
             self.panel.robot_hover = self._pick() if hovered else None
