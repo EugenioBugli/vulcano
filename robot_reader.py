@@ -19,6 +19,11 @@ while unknown or no longer being received:
              reader started. While motion runs they come from the log of the
              device gateway: the SDK does not flag single misses (2 ms)
     temp     motor temperatures in deg C, SDK order
+    cameras  camera -> whether the robot sees it: "ok" or what is wrong
+    audio    {"speaker", "mic"}: "ok" or what is wrong with the device
+    mic      level of each microphone (RMS of 16 bit samples), only while asked
+    tone     result of the last speaker check: {"id", "heard" (one per microphone),
+             "volume", "mute", "error"}
     wifi     network name, "" when not connected
     uptime   seconds since the robot booted
     version  last version installed (last entry of version.txt)
@@ -27,18 +32,24 @@ While the viewer shows a camera there is also a line per image, CAMERA_RATE a
 second: {"camera": name, "width", "height", "nv12": base64}. They are the images
 Booster publishes anyway, forwarded as they are; when not shown, not received.
 
+The microphones are listened to through the audio service of Booster, only while the
+viewer asks for their levels or checks the speaker: two short notes, that the
+microphones have to hear. Sound is neither stored nor sent, only its levels.
+
 It uses the Booster SDK only, the way t2_joint_cal does: no ROS node.
 While motion runs it only subscribes: nothing is sent to the robot. Once motion
 and the device gateway are gone it asks each motor for its position, one at a
 time, with the read-only query of t2_joint_cal: never enable, torque or zero.
 
 The viewer writes a line on stdin every second: "on", or "off" to keep it away
-from the CAN (before motion is booted), then the cameras it shows, if any. When
+from the CAN (before motion is booted), then what it shows, if anything: "head",
+"waist" (cameras), "mic" (levels), "tone:N" (check the speaker, once per N). When
 the lines stop (viewer closed or crashed, cable pulled) it cleans up and exits,
 so that nothing stays behind on the robot.
 """
 
 import base64
+import collections
 import glob
 import json
 import os
@@ -66,18 +77,26 @@ QUERY_GAP_S, REPLY_S = 0.002, 0.003                    # between two queries / w
 CAN_USERS = {"motion", "device_gateway", "robot_core"}      # while one is alive, stay off the CAN
 CAN_LOST_S = 0.5                                       # a motor silent for this long is lost
 CAMERAS = {"head": "rt/boostercamera/head/rgb", "waist": "rt/boostercamera/waist/rgb"}
+TONE_HZ, TONE_S, TONE_LEVEL = (1000, 1500), 0.5, 0.3      # the notes: each this long, of full scale
+AUDIO_RATE = 16000
 CAMERA_RATE = 15.0                                     # images per second passed on, of the 60 published
+# Each camera is a device of its own, on its own network, that streams to the robot over TCP.
+CAMERA_HOSTS, CAMERA_PORT = {"head": "192.168.127.10", "waist": "192.168.128.10"}, 7654
+CAMERA_MIN = 1e6                                       # bytes/s, it streams about 44e6
 ORPHAN_S = 5.0                                         # s without the viewer, then exit
 SYSTEM_S = 2.0                                         # period of the wifi/motion/uptime checks
 # Seconds without news after which a value is dropped.
 MAX_AGE = {"q": 0.5, "battery": 10.0, "mode": 3.0, "motion": 8.0, "errors": 2.0, "temp": 2.0,
-           "wifi": 8.0, "uptime": 8.0, "can": 0.5}
+           "wifi": 8.0, "uptime": 8.0, "cameras": 8.0, "audio": 8.0, "mic": 0.5, "can": 0.5}
 
 lost_reads = {}  # SDK index -> reads missed so far
 latest = {}      # field -> (value, arrival time)
 viewer_seen = time.monotonic()
 can_allowed, can_socket = False, None
 shown = set()    # cameras the viewer shows
+mic_shown, tone_wanted = False, 0
+tone = None      # result of the last speaker check
+stopping = threading.Event()
 images = {}      # camera -> last image not yet sent
 
 
@@ -86,11 +105,12 @@ def count_lost(i):
 
 
 def watch_viewer():
-    global viewer_seen, can_allowed, shown
+    global viewer_seen, can_allowed, shown, mic_shown, tone_wanted
     for line in sys.stdin:
         viewer_seen = time.monotonic()
-        word, *cameras = line.split() or [""]
-        can_allowed, shown = word == "on", CAMERAS.keys() & cameras
+        word, *wanted = line.split() or [""]
+        can_allowed, shown, mic_shown = word == "on", CAMERAS.keys() & wanted, "mic" in wanted
+        tone_wanted = next((int(w[5:]) for w in wanted if w.startswith("tone:")), tone_wanted)
     can_allowed = False
     viewer_seen = float("-inf")      # stdin closed: exit now
 
@@ -135,6 +155,155 @@ def running(names):
         except OSError:              # the process ended meanwhile
             continue
     return False
+
+
+def cameras_seen(before={}):
+    """State of each camera from the counters of the kernel, nothing is sent; None the first time."""
+    with open("/proc/net/route") as f:
+        networks = {line.split()[1]: line.split()[0] for line in f}        # address -> interface, hex
+    with open("/proc/net/tcp") as f:
+        connected = {line.split()[2] for line in f if line.split()[3] == "01"}
+    state = {}
+    for name, host in CAMERA_HOSTS.items():
+        address = socket.inet_aton(host)
+        code = "%08X" % struct.unpack("=I", address)
+        interface = networks.get("%08X" % struct.unpack("=I", address[:3] + bytes(1)))
+        if interface is None:
+            before.pop(name, None)
+            state[name] = "no network link"
+            continue
+        with open(f"/sys/class/net/{interface}/statistics/rx_bytes") as f:
+            now = int(f.read()), time.monotonic()
+        last, before[name] = before.get(name), now
+        if f"{code}:{CAMERA_PORT:04X}" not in connected:
+            state[name] = "not connected"
+        elif last is None:
+            state[name] = None
+        else:
+            state[name] = "ok" if (now[0] - last[0]) / (now[1] - last[1]) > CAMERA_MIN else "no data"
+    return state
+
+
+def audio_seen():
+    """Whether the USB speaker and microphones are there, and the service that owns them."""
+    with open("/proc/asound/pcm") as f:
+        usb = [line for line in f if "USB Audio" in line]
+    service = running({"audio"})
+    return {name: "not found" if not any(way in line for line in usb) else
+            "ok" if service else "audio service stopped" for name, way in (("speaker", "playback"), ("mic", "capture"))}
+
+
+class Microphones:
+    """The microphones as received from the audio service. Always close() it: the service
+    keeps the session of a client that vanished."""
+
+    def __init__(self):
+        self.last = time.monotonic()                     # when something was received
+        self.recent = collections.deque(maxlen=60)       # last blocks of samples (64 ms each), in memory only
+        self.manager = br.AudioManager()
+        self.manager.Init()
+        self.stream = self.manager.CreateCaptureStream()
+        try:
+            self.stream.Init(br.AudioCaptureStreamOptions())
+            self.stream.SetFrameCallback(self._on_frame)
+            self.stream.Start()
+        except Exception:
+            self.close()
+            raise
+
+    def _on_frame(self, frame):
+        try:                                             # an exception in here would kill the process
+            block = np.asarray(frame.raw_pcm, np.float32).reshape(-1, frame.raw_format.channels)
+            self.recent.append(block)
+            self.last = time.monotonic()
+            store("mic", [round(float(v), 1) for v in block.std(axis=0)])
+        except Exception as exc:
+            print(f"microphones: {exc}", file=sys.stderr, flush=True)
+
+    def close(self):
+        for step in (self.stream.Stop, self.stream.Destroy, self.manager.Shutdown):
+            try:
+                step()
+            except Exception:                            # e.g. never started: go on with the next
+                pass
+
+    def check_speaker(self):
+        """Play the notes; for each microphone whether it heard both."""
+        time.sleep(0.7)                                  # how it sounds before
+        t = np.arange(int(AUDIO_RATE * TONE_S)) / AUDIO_RATE
+        fade = np.clip(np.minimum(t, TONE_S - t) / 0.02, 0, 1)
+        notes = np.concatenate([np.sin(2 * np.pi * hz * t) * fade for hz in TONE_HZ])
+        if not self.recent:
+            raise RuntimeError("no sound from the microphones")
+        options = br.PlayerInitOptions()
+        options.source_type = br.AudioSourceType.kPcmStream
+        options.channels, options.sample_rate_hz, options.bits_per_sample = 1, AUDIO_RATE, 16
+        player = self.manager.CreatePlayer()
+        try:
+            player.Init(options)
+            player.Start()
+            player.PushPcmStream((notes * TONE_LEVEL * 32767).astype("<i2").tobytes())
+            time.sleep(len(TONE_HZ) * TONE_S + 0.8)      # it starts within 0.3 s
+        finally:
+            for step in (player.Stop, player.Destroy):
+                try:
+                    step()
+                except Exception:
+                    pass
+        return heard(np.concatenate(list(self.recent)), 0.5)
+
+
+def heard(sound, quiet_s):
+    """For each channel of `sound` whether it holds the notes, not there in its first `quiet_s`."""
+    n = AUDIO_RATE // 10                                 # windows of 0.1 s: one bin every 10 Hz
+    windows = sound[:len(sound) // n * n].reshape(-1, n, sound.shape[1]) * np.hanning(n)[None, :, None]
+    spectrum = np.abs(np.fft.rfft(windows, axis=1))
+    quiet = int(quiet_s * 10)
+    ok = np.ones(sound.shape[1], bool)
+    for hz in TONE_HZ:
+        k = hz // 10
+        around = np.r_[k - 15:k - 4, k + 5:k + 16]       # a voice or a clap is loud here too
+        note = spectrum[:, k] > 4 * spectrum[:, around].mean(axis=1)
+        loud = spectrum[:, k] > 8 * np.median(spectrum[:quiet, k], axis=0) + 1e-6
+        steady = note & loud
+        ok &= np.any(steady[:-3] & steady[1:-2] & steady[2:-1] & steady[3:], axis=0)      # for 0.4 s
+    return [bool(v) for v in ok]
+
+
+def run_audio():
+    """Open the microphones while they are wanted, check the speaker when asked."""
+    global np, tone
+    mics, done = None, 0
+    while True:
+        try:
+            asked = tone_wanted
+            wanted = (mic_shown or asked != done) and not stopping.is_set()
+            if wanted and mics is None:
+                import numpy as np                       # only needed here
+                mics = Microphones()
+            if wanted and asked != done:
+                done, result = asked, {"id": asked, "heard": [], "volume": None, "mute": None, "error": None}
+                try:
+                    result["volume"] = round(mics.manager.GetSystemVolume(), 2)
+                    result["mute"] = mics.manager.GetSystemMute()
+                    result["heard"] = mics.check_speaker()
+                except Exception as exc:
+                    result["error"] = str(exc)
+                tone = result
+            silent = mics is not None and time.monotonic() - mics.last > 3.0     # e.g. the service restarted
+            if mics is not None and (silent or not wanted):
+                mics.close()
+                mics = None
+                stopping.wait(2.0 if silent else 0)
+        except Exception as exc:
+            print(f"audio: {exc}", file=sys.stderr, flush=True)
+            if tone_wanted != done:
+                done = tone_wanted
+                tone = {"id": done, "heard": [], "volume": None, "mute": None, "error": str(exc)}
+            stopping.wait(2.0)
+        if stopping.is_set() and mics is None:
+            return
+        time.sleep(0.05)
 
 
 def motor_list():
@@ -279,7 +448,8 @@ def follow_log():
 
 def poll_system():
     while True:
-        for field, read in (("wifi", wifi_name), ("motion", lambda: running({"motion"})),
+        for field, read in (("wifi", wifi_name), ("cameras", cameras_seen), ("audio", audio_seen),
+                            ("motion", lambda: running({"motion"})),
                             ("uptime", lambda: int(time.clock_gettime(time.CLOCK_BOOTTIME)))):
             try:
                 store(field, read())
@@ -324,12 +494,14 @@ threading.Thread(target=poll_system, daemon=True).start()
 threading.Thread(target=read_can, daemon=True).start()
 threading.Thread(target=follow_log, daemon=True).start()
 threading.Thread(target=watch_viewer, daemon=True).start()
+audio = threading.Thread(target=run_audio, daemon=True)
+audio.start()
 version = installed_version()
 cameras = {}     # name -> open channel
 try:
     while time.monotonic() - viewer_seen < ORPHAN_S:
         print(json.dumps({"version": version, "can_off": not can_allowed and can_socket is None,
-                          "lost_reads": list(lost_reads.items()),
+                          "lost_reads": list(lost_reads.items()), "tone": tone,
                           **{f: current(f) for f in MAX_AGE}}), flush=True)
         for name in shown - cameras.keys():
             cameras[name] = open_camera(name)
@@ -342,6 +514,8 @@ try:
 except OSError:           # the viewer went away
     pass
 can_allowed = False
+stopping.set()
+audio.join(timeout=6.0)
 # Close everything explicitly: DDS leaves shared-memory files behind otherwise.
 for camera in cameras.values():
     camera.CloseChannel()

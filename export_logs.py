@@ -19,7 +19,7 @@ EXPORTS = ROOT / "exports"
 # What to take: files touched in the last `hours`, at most the last `file_mb` of each.
 LIMITS = {"hours": 48, "file_mb": 50, "mb_per_s": 8}
 # Away from the CPUs of the control loop and of the motor network, see robot_link.py.
-REMOTE = ("taskset -pc 10-13 $$ >/dev/null; renice -n 19 $$ >/dev/null; ionice -c3 -p $$; "
+REMOTE = ("ulimit -c 0; taskset -pc 10-13 $$ >/dev/null; renice -n 19 $$ >/dev/null; ionice -c3 -p $$; "
           "exec python3 -u -c 'import sys, json; exec(json.loads(sys.stdin.readline()))' vulcano_export")
 RESULT_S = 6.0       # how long the outcome stays on the button
 

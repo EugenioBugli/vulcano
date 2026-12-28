@@ -116,6 +116,7 @@ ZERO_RGB = (112, 226, 142)                        # the check mark next to the n
 GHOST_FADE_RATE = 10.0                            # show/hide fade of the reference (1/s)
 BTN_H, BTN_PAD_X = 24, 14
 KILL_CONFIRM = (0.5, 4.0)    # the second click on KILL MOTION counts between these (s after the first)
+BAD_RGB = (238, 96, 86)      # a button when the robot does not see its device, or it does not work
 LABEL_FONT, VALUE_FONT, INFO_FONT = 11, 17, 14
 LABEL_GREY, VALUE_GREY = 112, 205
 # Per-motor readings on each joint row, right-aligned at these x (from the panel's
@@ -275,6 +276,8 @@ class ChannelPanel:
         self.info = dict(INFO_FIELDS)  # robot status, label -> text
         self.button_text = {}           # button label -> text shown instead of it
         self.button_on = set()          # labels of the buttons that stay lit
+        self.button_bad = set()         # labels of the buttons in red
+        self.button_good = set()        # labels of the buttons in green
         # button label -> action (placeholders until they do something)
         self.on_button = {b: (lambda b=b: print(f"{b.lower()}: not implemented yet", flush=True))
                           for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
@@ -597,9 +600,11 @@ class ChannelPanel:
                 self._sprites[key] = (np.asarray(img, np.float32) / 255.0, 0, -h / 2)
             text = self._sprite(self.button_text.get(label, label), LABEL_FONT * s)
             cy = (t + b) / 2
-            items.append((self._sprites[key], x0 + l, cy, LABEL_GREY + (BRIGHT - LABEL_GREY) * g, 0.6 + 0.4 * g))
-            items.append((text, self._centre(text, x0 + (l + r) / 2), cy,
-                          LABEL_GREY + (BRIGHT - LABEL_GREY) * g, 1.0))
+            colour = LABEL_GREY + (BRIGHT - LABEL_GREY) * g
+            if label in self.button_bad or label in self.button_good:
+                colour = tuple(c * (0.8 + 0.2 * g) for c in (BAD_RGB if label in self.button_bad else ZERO_RGB))
+            items.append((self._sprites[key], x0 + l, cy, colour, 0.6 + 0.4 * g))
+            items.append((text, self._centre(text, x0 + (l + r) / 2), cy, colour, 1.0))
         return items
 
     @staticmethod
@@ -904,6 +909,8 @@ class Viewer:
             self.panel.on_button["EXPORT LOG"] = self.log_export.start
             for name in ("head", "waist"):
                 self.panel.on_button[f"{name.upper()} CAMERA"] = lambda n=name: self._toggle_camera(n)
+            self.panel.on_button["MIC CHECK"] = lambda: self.link.show_mic(not self.link.mic)
+            self.panel.on_button["AUDIO CHECK"] = self.link.check_speaker
         self.camera_view = CameraView(load_font)
         self.opt = mujoco.MjvOption()
         self.opt.sitegroup[:] = 0          # hide sites (imu, linkage anchors)
@@ -1140,6 +1147,41 @@ class Viewer:
             self.panel.detail_rows = DETAIL_CAN if "Error" in texts else DETAIL_MOTION
         self.panel.lost_recent = {j: n for j, (_, n) in link.lost_reads.items() if n and self.panel.motor_detail}
 
+    def _camera_fault(self, name):
+        """Why there is no image: the robot does not see the camera, or it does but nothing gets here."""
+        fault = self.link.camera_fault(name)
+        if not fault and self.link.status.startswith("LIVE") and self.camera_view.missing(name, self.link.images):
+            fault = "no image published"
+        return fault
+
+    def _mic_fault(self):
+        """What is wrong with the microphones; the flat ones are only known while showing the levels."""
+        fault = self.link.audio_fault("mic")
+        if not fault and self.link.status.startswith("LIVE"):
+            flat = self.camera_view.flat()
+            if self.camera_view.missing("mic", {}):
+                fault = "nothing received"
+            elif flat:
+                fault = "no signal from " + ", ".join(f"mic {i + 1}" for i in flat)
+        return fault
+
+    def _show_audio(self):
+        """AUDIO CHECK button: what it is doing, then how it went."""
+        link, label = self.link, "AUDIO CHECK"
+        fault, verdict = link.audio_fault("speaker"), link.speaker_verdict
+        if link.checking_speaker:
+            text = "LISTENING…"
+            self.panel.button_on.add(label)
+        elif fault:
+            text = f"SPEAKER {fault.upper()}" if fault == "not found" else fault.upper()
+            self.panel.button_bad.add(label)
+        elif verdict:
+            text = f"AUDIO: {verdict[1]}"
+            (self.panel.button_good if verdict[0] else self.panel.button_bad).add(label)
+        else:
+            text = label
+        self.panel.button_text[label] = text
+
     def _toggle_camera(self, name):
         self.link.show_camera(name, name not in self.link.cameras)
 
@@ -1183,7 +1225,18 @@ class Viewer:
             self._show_angles()
             cameras = self.link.cameras if self.link else set()
             self.panel.button_on = {f"{name.upper()} CAMERA" for name in cameras}
-            self.camera_view.update(cameras, dt)
+            faults = {name: self._camera_fault(name) for name in ("head", "waist")} if self.link else {}
+            self.panel.button_bad = {f"{name.upper()} CAMERA" for name, fault in faults.items() if fault}
+            self.panel.button_good = set()
+            if self.link:
+                self._show_audio()
+                faults["mic"] = self._mic_fault()
+                if self.link.mic:
+                    self.panel.button_on.add("MIC CHECK")
+                if faults["mic"]:
+                    self.panel.button_bad.add("MIC CHECK")
+            shown = cameras | {"mic"} if self.link and self.link.mic else cameras
+            self.camera_view.update(shown, dt, faults, self.link.mic_levels if self.link else None)
             W, H, s = self._frame()
             hovered = glfw.get_window_attrib(self.window, glfw.HOVERED) and not self.dragging
             self.panel.robot_hover = self._pick() if hovered else None
