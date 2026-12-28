@@ -1,5 +1,6 @@
 """Live state of the robot, read over SSH in a background thread."""
 
+import base64
 import json
 import subprocess
 import threading
@@ -49,7 +50,10 @@ class RobotLink:
         self._status, self._rx = "CONNECTING", None
         self._proc, self._closed = None, False
         self.motion_busy = None          # "KILLING..." / "BOOTING..." while set_motion works
+        self.cameras = set()             # cameras to receive ("head", "waist"), see show_camera
+        self.images = {}                 # camera -> (width, height, NV12 bytes, arrival time)
         self._wake = threading.Event()   # set on close, to stop waiting
+        self._beat = threading.Event()   # set to send the next heartbeat at once
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -82,9 +86,10 @@ class RobotLink:
         try:
             proc.stdin.write(json.dumps((ROOT / "robot_reader.py").read_text()) + "\n")
             while not self._closed and proc.poll() is None:
-                proc.stdin.write("on\n" if self._can_ok else "off\n")
+                proc.stdin.write(" ".join(["on" if self._can_ok else "off", *self.cameras]) + "\n")
                 proc.stdin.flush()
-                self._wake.wait(BEAT_S)
+                self._beat.wait(BEAT_S)
+                self._beat.clear()
             proc.stdin.close()
         except OSError:
             pass                         # connection lost: _run notices
@@ -92,6 +97,11 @@ class RobotLink:
     def _on_line(self, line):
         try:
             state = json.loads(line)
+            if "camera" in state:
+                if state["camera"] in self.cameras:              # not a late one, already closed
+                    self.images[state["camera"]] = (state["width"], state["height"],
+                                                    base64.b64decode(state["nv12"]), time.monotonic())
+                return
             q = state["q"]
         except (ValueError, TypeError, KeyError):
             return                       # not ours (e.g. an SDK log line)
@@ -128,6 +138,13 @@ class RobotLink:
             self._lost_time = now
         before = self._lost_history[0]
         self.lost_reads = {j: (n, n - before.get(j, 0)) for j, n in counts.items()}
+
+    def show_camera(self, name, on: bool):
+        """Start or stop receiving the images of a camera."""
+        self.cameras = self.cameras | {name} if on else self.cameras - {name}
+        if not on:
+            self.images.pop(name, None)
+        self._beat.set()
 
     def set_motion(self, on: bool):
         """Boot or kill the motion container, in the background. Never retried."""
@@ -173,6 +190,7 @@ class RobotLink:
         """Let the reader clean up and exit on the robot, then drop the connection."""
         self._closed = True
         self._wake.set()
+        self._beat.set()
         self._thread.join(timeout=4.0)
         if self._thread.is_alive() and self._proc is not None:
             self._proc.terminate()

@@ -40,6 +40,7 @@ import yaml
 from OpenGL import GL
 from PIL import Image, ImageDraw, ImageFont
 
+from camera_view import CameraView
 from export_logs import LogExport
 from robot_link import RobotLink, error_text
 
@@ -86,26 +87,28 @@ class Button(str):
     """A header cell that is a button (a pill around its label) instead of a field."""
 
 
-# Header: one row per tuple, every row CELL_H tall; a row's cells share the
-# column width equally (three across for the grid, two like the buttons under
-# it, None leaves a cell empty). A cell is a field (label over value), a
-# Button. Grouped by topic: link & power, state, system, then actions.
+# Header: one row per tuple; a row's cells share the column width equally (three
+# across for the fields, two for the buttons, None leaves a cell empty). A cell is
+# a field (label over value) or a Button. Grouped by topic: link & power, state,
+# system, then actions.
 INFO_ROWS = (("Connection", "Wi-Fi", "Battery"),
              ("Mode", "Motion", "Errors"),
              ("Firmware", "Uptime", "Resolution"),
-             (Button("MOTION"), Button("WAIST CAMERA")),
-             (Button("EXPORT LOG"), Button("MIC CHECK"), Button("AUDIO CHECK")))
+             (Button("MOTION"), Button("EXPORT LOG")),
+             (Button("HEAD CAMERA"), Button("WAIST CAMERA")),
+             (Button("MIC CHECK"), Button("AUDIO CHECK")))
 INFO_FIELDS = {"Firmware": INFO_PLACEHOLDER, "Motion": INFO_PLACEHOLDER, "Connection": INFO_PLACEHOLDER, "Battery": "# %",
                "Mode": INFO_PLACEHOLDER, "Errors": "#",
                "Wi-Fi": INFO_PLACEHOLDER, "Uptime": INFO_PLACEHOLDER,
                "Resolution": "# X #"}
-CELL_H, HEAD_GAP = 54, 18
+CELL_H, BTN_ROW_H, HEAD_GAP = 54, 40, 18       # height of a row of fields / of buttons
 LABEL_Y, VALUE_Y = 0.30, 0.68           # label / value lines inside a row (fraction of CELL_H)
-ROW_MID = (LABEL_Y + VALUE_Y) / 2       # visual centre of a row: one-line rows sit here
+ROW_H = [BTN_ROW_H if all(isinstance(c, Button) for c in cells) else CELL_H for cells in INFO_ROWS]
+ROW_TOP = [TOP_PAD + sum(ROW_H[:n]) for n in range(len(ROW_H) + 1)]     # the last one is where the header ends
 SECTION_H = 40     # pinned band between header and list, holding the title button
 # Buttons heading the joint list, on the header's column axes. A button is a
 # thin pill around its label; ZERO GHOST shows/hides the zero-pose reference.
-TITLE_BUTTONS = ("JOINT DIAGNOSTIC", "ZERO GHOST")   # on the two column axes, like MIC/AUDIO
+TITLE_BUTTONS = ("JOINT DIAGNOSTIC", "ZERO GHOST")   # on the two column axes, like the others
 # With the ghost on, a joint this close to its ghost turns green, on the robot and in the list.
 ZERO_TOL = np.radians(1.0)
 ZERO_RGBA, ZERO_LIT_RGBA = np.array([0.24, 0.74, 0.38, 1.0]), np.array([0.50, 0.95, 0.60, 1.0])  # lit: hovered/selected
@@ -271,6 +274,7 @@ class ChannelPanel:
         self.hl = {}                   # geom id -> [t, original matid, original rgba, highlight rgba]
         self.info = dict(INFO_FIELDS)  # robot status, label -> text
         self.button_text = {}           # button label -> text shown instead of it
+        self.button_on = set()          # labels of the buttons that stay lit
         # button label -> action (placeholders until they do something)
         self.on_button = {b: (lambda b=b: print(f"{b.lower()}: not implemented yet", flush=True))
                           for b in TITLE_BUTTONS + tuple(c for r in INFO_ROWS for c in r if isinstance(c, Button))}
@@ -322,7 +326,7 @@ class ChannelPanel:
 
     def list_top(self, s):
         """Top edge (top-down px) of the scrolling list, under the header and its title."""
-        return (TOP_PAD + len(INFO_ROWS) * CELL_H + HEAD_GAP + SECTION_H) * s
+        return (ROW_TOP[-1] + HEAD_GAP + SECTION_H) * s
 
     def _max_scroll(self, H, s):
         view = H - self.list_top(s)
@@ -425,6 +429,7 @@ class ChannelPanel:
         lit = {self.hover[:2]} if self.clickable() else set()
         lit |= {("joint", self.index[j]) for j in (self.robot_hover, self.selected) if j}
         lit |= {("zero", self.index[j]) for j in self.at_zero}
+        lit |= {("button", b) for b in self.button_on}
         for key in set(self.glow) | lit:
             t = approach(self.glow.get(key, 0.0), float(key in lit), dt, 18.0)
             if t < 0.01 and key not in lit:
@@ -571,7 +576,7 @@ class ChannelPanel:
             for col, cell in enumerate(cells):
                 if isinstance(cell, Button):
                     centres.append((cell, (PAD + share * (col + 0.5)) * s,
-                                    (TOP_PAD + (row + ROW_MID) * CELL_H) * s))
+                                    (ROW_TOP[row] + ROW_H[row] / 2) * s))
         boxes = {}
         for label, cx, cy in centres:
             w = self._sprite(self.button_text.get(label, label), LABEL_FONT * s)[0].shape[1] + 2 * BTN_PAD_X * s
@@ -613,7 +618,7 @@ class ChannelPanel:
         """Status header: rows of label-over-value cells (see INFO_ROWS)."""
         items = []
         for row, cells in enumerate(INFO_ROWS):
-            items += self._cells(cells, self.info, x0, (TOP_PAD + row * CELL_H) * s, CELL_H * s, VALUE_FONT, 1.0, s)
+            items += self._cells(cells, self.info, x0, ROW_TOP[row] * s, ROW_H[row] * s, VALUE_FONT, 1.0, s)
         return items
 
     def _cells(self, cells, texts, x0, top, h, font, alpha, s):
@@ -897,6 +902,9 @@ class Viewer:
         self.log_export = LogExport()
         if self.link:
             self.panel.on_button["EXPORT LOG"] = self.log_export.start
+            for name in ("head", "waist"):
+                self.panel.on_button[f"{name.upper()} CAMERA"] = lambda n=name: self._toggle_camera(n)
+        self.camera_view = CameraView(load_font)
         self.opt = mujoco.MjvOption()
         self.opt.sitegroup[:] = 0          # hide sites (imu, linkage anchors)
         self.opt.geomgroup[:] = 0
@@ -967,7 +975,8 @@ class Viewer:
             return None
         W, H, s = self._frame()
         fx, fy = self._cursor_fb()
-        if not (0 <= fx < W and 0 <= fy < H) or self.panel.inside(fx, fy, W, H, s):
+        if not (0 <= fx < W and 0 <= fy < H) or self.panel.inside(fx, fy, W, H, s) \
+                or self.camera_view.inside(fx, fy, W - self.panel.width(s), H, s):
             return None
         fwd, up = np.asarray(c.forward, float), np.asarray(c.up, float)
         x = c.frustum_center + (2.0 * fx / W - 1.0) * c.frustum_width
@@ -1064,9 +1073,10 @@ class Viewer:
     def _draw(self, W, H, s):
         m, d = self.model, self.data
         # One full-window pass (continuous background, no seams). The robot is
-        # centred in the space left of the list by shifting the frustum.
+        # centred between the camera images, if any, and the list by shifting the frustum.
         view_w = max(W - self.panel.width(s), 1)
-        self.cam.distance = self.base_distance * max(1.0, H / view_w)   # fovy is vertical
+        left = self.camera_view.width(view_w, H, s)
+        self.cam.distance = self.base_distance * max(1.0, H / (view_w - left))   # fovy is vertical
         mujoco.mjv_updateScene(m, d, self.opt, self.pert, self.cam,
                                mujoco.mjtCatBit.mjCAT_ALL, self.scene)
         if self.ghost is not None and self.ghost_fade > 0.01:   # overlay the reference, see-through
@@ -1077,8 +1087,9 @@ class Viewer:
         for c in self.scene.camera:
             half_w = 0.5 * (c.frustum_top - c.frustum_bottom) * W / H
             c.frustum_width = half_w
-            c.frustum_center = half_w * (1.0 - view_w / W)
+            c.frustum_center = half_w * (1.0 - (view_w + left) / W)
         mujoco.mjr_render(rect(0, 0, W, H), self.scene, self.ctx)
+        self.camera_view.draw(self.link.images if self.link else {}, view_w, W, H, s)
         self.panel.draw(W, H, s)
 
     def _update_cursor(self):
@@ -1129,6 +1140,9 @@ class Viewer:
             self.panel.detail_rows = DETAIL_CAN if "Error" in texts else DETAIL_MOTION
         self.panel.lost_recent = {j: n for j, (_, n) in link.lost_reads.items() if n and self.panel.motor_detail}
 
+    def _toggle_camera(self, name):
+        self.link.show_camera(name, name not in self.link.cameras)
+
     def _angles(self) -> dict:
         """Joint name -> angle shown (rad), only the live ones when mirroring the robot."""
         if self.link:
@@ -1167,6 +1181,9 @@ class Viewer:
                     mujoco.mj_step(m, d)
 
             self._show_angles()
+            cameras = self.link.cameras if self.link else set()
+            self.panel.button_on = {f"{name.upper()} CAMERA" for name in cameras}
+            self.camera_view.update(cameras, dt)
             W, H, s = self._frame()
             hovered = glfw.get_window_attrib(self.window, glfw.HOVERED) and not self.dragging
             self.panel.robot_hover = self._pick() if hovered else None
@@ -1179,6 +1196,7 @@ class Viewer:
             glfw.poll_events()
         self.log_export.close()
         self.panel.free()
+        self.camera_view.free()
         self.ctx.free()
         glfw.destroy_window(self.window)
         glfw.terminate()

@@ -23,16 +23,22 @@ while unknown or no longer being received:
     uptime   seconds since the robot booted
     version  last version installed (last entry of version.txt)
 
+While the viewer shows a camera there is also a line per image, CAMERA_RATE a
+second: {"camera": name, "width", "height", "nv12": base64}. They are the images
+Booster publishes anyway, forwarded as they are; when not shown, not received.
+
 It uses the Booster SDK only, the way t2_joint_cal does: no ROS node.
 While motion runs it only subscribes: nothing is sent to the robot. Once motion
 and the device gateway are gone it asks each motor for its position, one at a
 time, with the read-only query of t2_joint_cal: never enable, torque or zero.
 
 The viewer writes a line on stdin every second: "on", or "off" to keep it away
-from the CAN (before motion is booted). When the lines stop (viewer closed or crashed, cable pulled)
-it cleans up and exits, so that nothing stays behind on the robot.
+from the CAN (before motion is booted), then the cameras it shows, if any. When
+the lines stop (viewer closed or crashed, cable pulled) it cleans up and exits,
+so that nothing stays behind on the robot.
 """
 
+import base64
 import glob
 import json
 import os
@@ -59,6 +65,8 @@ QUERY = bytes((0xE0, 0x01))                            # "report your position"
 QUERY_GAP_S, REPLY_S = 0.002, 0.003                    # between two queries / wait for a reply
 CAN_USERS = {"motion", "device_gateway", "robot_core"}      # while one is alive, stay off the CAN
 CAN_LOST_S = 0.5                                       # a motor silent for this long is lost
+CAMERAS = {"head": "rt/boostercamera/head/rgb", "waist": "rt/boostercamera/waist/rgb"}
+CAMERA_RATE = 15.0                                     # images per second passed on, of the 60 published
 ORPHAN_S = 5.0                                         # s without the viewer, then exit
 SYSTEM_S = 2.0                                         # period of the wifi/motion/uptime checks
 # Seconds without news after which a value is dropped.
@@ -69,6 +77,8 @@ lost_reads = {}  # SDK index -> reads missed so far
 latest = {}      # field -> (value, arrival time)
 viewer_seen = time.monotonic()
 can_allowed, can_socket = False, None
+shown = set()    # cameras the viewer shows
+images = {}      # camera -> last image not yet sent
 
 
 def count_lost(i):
@@ -76,10 +86,11 @@ def count_lost(i):
 
 
 def watch_viewer():
-    global viewer_seen, can_allowed
+    global viewer_seen, can_allowed, shown
     for line in sys.stdin:
         viewer_seen = time.monotonic()
-        can_allowed = line.strip() == "on"
+        word, *cameras = line.split() or [""]
+        can_allowed, shown = word == "on", CAMERAS.keys() & cameras
     can_allowed = False
     viewer_seen = float("-inf")      # stdin closed: exit now
 
@@ -284,6 +295,23 @@ def on_state(msg):
     store("errors", [[i, None] for i, m in enumerate(msg.motor_state_parallel) if m.lost])
 
 
+def open_camera(name):
+    """Receive the images of a camera; the ones over CAMERA_RATE are dropped unread."""
+    due = 0.0
+
+    def on_image(msg):
+        nonlocal due
+        now = time.monotonic()
+        if now >= due and msg.encoding == "nv12":
+            due = max(due + 1.0 / CAMERA_RATE, now - 1.0 / CAMERA_RATE)
+            images[name] = {"camera": name, "width": msg.width, "height": msg.height,
+                            "nv12": base64.b64encode(bytes(msg.data)).decode()}
+
+    channel = br.ImageSubscriber(on_image, CAMERAS[name])
+    channel.InitChannel()
+    return channel
+
+
 br.ChannelFactory.Instance().Init(0, "127.0.0.1")
 joints = br.B1LowStateSubscriber(on_state)
 joints.InitChannel()
@@ -297,16 +325,26 @@ threading.Thread(target=read_can, daemon=True).start()
 threading.Thread(target=follow_log, daemon=True).start()
 threading.Thread(target=watch_viewer, daemon=True).start()
 version = installed_version()
+cameras = {}     # name -> open channel
 try:
     while time.monotonic() - viewer_seen < ORPHAN_S:
         print(json.dumps({"version": version, "can_off": not can_allowed and can_socket is None,
                           "lost_reads": list(lost_reads.items()),
                           **{f: current(f) for f in MAX_AGE}}), flush=True)
+        for name in shown - cameras.keys():
+            cameras[name] = open_camera(name)
+        for name in cameras.keys() - shown:
+            cameras.pop(name).CloseChannel()
+            images.pop(name, None)
+        for name in list(images):
+            print(json.dumps(images.pop(name)), flush=True)
         time.sleep(1.0 / RATE)
 except OSError:           # the viewer went away
     pass
 can_allowed = False
 # Close everything explicitly: DDS leaves shared-memory files behind otherwise.
+for camera in cameras.values():
+    camera.CloseChannel()
 joints.CloseChannel()
 battery.CloseChannel()
 mode.CloseChannel()
